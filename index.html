@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en" data-theme="parchment-olive">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>Olive Reader</title>
+    <script>
+      (function () {
+        var allowed = {
+          "parchment-olive": true,
+          "aged-sepia": true,
+          "candlelight-dusk": true,
+          "midnight-ink": true
+        };
+        try {
+          var saved = localStorage.getItem("olivereader-theme");
+          if (saved && allowed[saved]) {
+            document.documentElement.setAttribute("data-theme", saved);
+          }
+        } catch (_) {
+          // Ignore storage restrictions; backend settings remain authoritative.
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

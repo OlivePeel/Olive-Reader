@@ -1,0 +1,654 @@
+/* =====================================================================
+   OliveReader Reflowable Book Engine — Open-Book Two-Page Spread UI
+   Strict straight corners (border-radius: 0), comfy paper surface
+   ===================================================================== */
+
+.reflow-reader {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background-color: var(--bg-desk);
+  color: var(--ink-primary);
+  overflow: hidden;
+  border-radius: 0;
+}
+
+.reflow-stage-area {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 28px 18px;
+  overflow: hidden;
+}
+
+/* Printed physical-book sheet container */
+.reflow-book-sheet {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 1180px;
+  height: 100%;
+  min-height: 0;
+  background-color: var(--bg-page);
+  background-image: var(--paper-grain);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--page-elevation);
+  overflow: hidden;
+  border-radius: 0;
+}
+
+.reflow-book-sheet.is-single {
+  max-width: 720px;
+}
+
+.reflow-book-sheet.is-scroll {
+  max-width: 780px;
+}
+
+/* Subtle center spine crease shadow for two-page open-book spreads */
+.reflow-spine-crease {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 64px;
+  transform: translateX(-50%);
+  background: var(--spine-shadow);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.reflow-spine-crease::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  background-color: var(--border-subtle);
+  opacity: 0.45;
+}
+
+.reflow-running-header {
+  position: relative;
+  z-index: 3;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  column-gap: 68px;
+  align-items: center;
+  height: 36px;
+  padding: 0 38px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.reflow-running-header.is-single,
+.reflow-running-header.is-scroll {
+  grid-template-columns: 1fr;
+}
+
+.reflow-running-half {
+  display: grid;
+  grid-template-columns: 44px 1fr 44px;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+}
+
+.reflow-page-num {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: var(--ink-secondary);
+  justify-self: start;
+}
+
+.reflow-page-num-right {
+  justify-self: end;
+}
+
+.reflow-page-spacer {
+  display: block;
+}
+
+.reflow-running-title,
+.reflow-running-chapter {
+  justify-self: center;
+  text-align: center;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reflow-canvas-slot {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  margin: 20px 38px 26px;
+  overflow: hidden;
+}
+
+.reflow-book-sheet.is-scroll .reflow-canvas-slot {
+  margin: 0;
+}
+
+.reflow-paginated-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.reflow-viewport {
+  position: relative;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.reflow-columns {
+  column-fill: auto;
+  will-change: transform;
+  transition: transform 160ms ease-out;
+}
+
+.reflow-edge-turn {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  z-index: 4;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.reflow-edge-turn:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+  opacity: 0.35;
+}
+
+.reflow-edge-turn:disabled {
+  cursor: default;
+}
+
+.reflow-edge-turn-left {
+  left: -38px;
+}
+
+.reflow-edge-turn-right {
+  right: -38px;
+}
+
+/* Continuous scroll mode canvas */
+.reflow-scroll-canvas {
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 28px 46px 56px;
+}
+
+.reflow-scroll-prose {
+  max-width: 68ch;
+  margin: 0 auto;
+}
+
+/* Loading & error states */
+.reflow-state-message {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  height: 100%;
+  padding: 24px;
+  text-align: center;
+  color: var(--ink-secondary);
+  font-size: 13px;
+}
+
+.reflow-state-error strong {
+  font-family: var(--font-serif);
+  font-size: 16px;
+  color: var(--ink-primary);
+}
+
+/* =====================================================================
+   Editorial Book Prose Typography & Light Novel Illustration Fit
+   ===================================================================== */
+
+.reflow-prose {
+  font-family: var(--font-serif);
+  color: var(--ink-primary);
+  overflow-wrap: break-word;
+  word-wrap: break-word;
+  text-rendering: optimizeLegibility;
+}
+
+.reflow-prose h1,
+.reflow-prose h2,
+.reflow-prose h3,
+.reflow-prose h4,
+.reflow-prose h5,
+.reflow-prose h6 {
+  font-family: var(--font-serif);
+  font-weight: 600;
+  color: var(--ink-primary);
+  line-height: 1.25;
+  break-after: avoid;
+  page-break-after: avoid;
+  margin: 1.1em 0 0.55em;
+}
+
+.reflow-prose h1 {
+  font-size: 1.55em;
+  margin-top: 0.2em;
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.reflow-prose h2 {
+  font-size: 1.3em;
+}
+
+.reflow-prose h3 {
+  font-size: 1.12em;
+}
+
+.reflow-prose p {
+  margin: 0 0 0.9em;
+  text-align: justify;
+  hyphens: auto;
+  orphans: 2;
+  widows: 2;
+}
+
+.reflow-prose blockquote {
+  margin: 1em 0;
+  padding: 0.45em 1em;
+  border-left: 3px solid var(--accent);
+  background-color: var(--bg-surface);
+  color: var(--ink-secondary);
+  font-style: italic;
+  break-inside: avoid;
+}
+
+.reflow-prose ul,
+.reflow-prose ol {
+  margin: 0.6em 0 0.9em;
+  padding-left: 1.6em;
+}
+
+.reflow-prose li {
+  margin-bottom: 0.35em;
+}
+
+.reflow-prose hr {
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  margin: 1.4em auto;
+  width: 44%;
+}
+
+.reflow-prose pre {
+  margin: 0.9em 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.84em;
+  line-height: 1.5;
+  break-inside: avoid;
+  border-radius: 0;
+}
+
+.reflow-prose code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.86em;
+  padding: 0.08em 0.3em;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 0;
+}
+
+.reflow-prose pre code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.reflow-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1em 0;
+  font-size: 0.9em;
+  break-inside: avoid;
+}
+
+.reflow-prose th,
+.reflow-prose td {
+  padding: 6px 10px;
+  border: 1px solid var(--border-subtle);
+  text-align: left;
+}
+
+.reflow-prose th {
+  background-color: var(--bg-surface);
+  font-weight: 600;
+}
+
+.reflow-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.reflow-prose a.olive-external-link {
+  color: var(--ink-secondary);
+  text-decoration: underline dotted;
+  cursor: not-allowed;
+}
+
+/* Footnote reference links */
+.reflow-prose a.olive-noteref,
+.reflow-prose a[data-olive-noteref="true"] {
+  display: inline-block;
+  padding: 0 3px;
+  margin: 0 1px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--accent-soft);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 0.72em;
+  font-weight: 600;
+  line-height: 1.35;
+  text-decoration: none;
+  vertical-align: super;
+  border-radius: 0;
+}
+
+.reflow-prose a.olive-noteref:hover,
+.reflow-prose a[data-olive-noteref="true"]:hover {
+  border-color: var(--accent);
+  background-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+/* EPUB 3 popup-intended footnote asides stay tucked away until clicked */
+.reflow-prose aside[data-olive-aside-footnote="true"] {
+  display: none;
+}
+
+/* Light Novel full-page illustration fit: never clipped across columns */
+.reflow-prose img {
+  display: block;
+  max-width: 100%;
+  max-height: var(--reflow-illustration-max-h, 520px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  margin: 0.65em auto;
+  break-inside: avoid;
+  page-break-inside: avoid;
+  border-radius: 0;
+}
+
+.reflow-prose figure,
+.reflow-prose [data-olive-illustration="true"] {
+  margin: 0.4em auto;
+  padding: 0;
+  text-align: center;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.reflow-prose figure[data-olive-illustration="true"] img,
+.reflow-prose img[data-olive-illustration="true"] {
+  max-width: 100%;
+  max-height: var(--reflow-illustration-max-h, 520px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+}
+
+.reflow-prose figcaption {
+  margin-top: 6px;
+  font-family: var(--font-sans);
+  font-size: 0.8em;
+  color: var(--ink-secondary);
+  text-align: center;
+}
+
+.reflow-prose .olive-external-image {
+  display: inline-block;
+  padding: 4px 8px;
+  border: 1px dashed var(--border-subtle);
+  font-family: var(--font-sans);
+  font-size: 0.8em;
+  color: var(--ink-secondary);
+}
+
+/* Search highlight marks */
+.reflow-prose mark.olive-search-mark {
+  background-color: var(--accent-soft);
+  color: var(--ink-primary);
+  border-bottom: 2px solid var(--accent);
+  padding: 0 1px;
+  border-radius: 0;
+}
+
+/* =====================================================================
+   Inline Footnote Popup Overlay (Crisp Straight Corners)
+   ===================================================================== */
+
+.reflow-footnote-popup {
+  position: fixed;
+  z-index: 36;
+  width: min(340px, calc(100vw - 32px));
+  max-height: 280px;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--accent);
+  box-shadow: var(--page-elevation);
+  border-radius: 0;
+}
+
+.reflow-footnote-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--bg-rail);
+  flex-shrink: 0;
+}
+
+.reflow-footnote-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-primary);
+}
+
+.reflow-footnote-close {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  border-radius: 0;
+}
+
+.reflow-footnote-close:hover {
+  background-color: var(--bg-hover);
+  border-color: var(--border-subtle);
+  color: var(--ink-primary);
+}
+
+.reflow-footnote-body {
+  padding: 12px 14px;
+  overflow-y: auto;
+  font-family: var(--font-serif);
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--ink-primary);
+}
+
+.reflow-footnote-body p {
+  margin: 0 0 0.6em;
+}
+
+.reflow-footnote-body p:last-child {
+  margin-bottom: 0;
+}
+
+/* =====================================================================
+   Expandable Hover + Drag-to-Scrub Bottom Progress Bar
+   ===================================================================== */
+
+.reflow-progress-hit {
+  position: relative;
+  width: 100%;
+  height: 16px;
+  display: flex;
+  align-items: flex-end;
+  flex-shrink: 0;
+  user-select: none;
+  touch-action: none;
+}
+
+.reflow-progress-hit.is-scrubbable {
+  cursor: pointer;
+}
+
+.reflow-progress-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  background-color: var(--bg-active);
+  border-radius: 0;
+  transition: height 120ms ease;
+}
+
+.reflow-progress-hit.is-scrubbable:hover .reflow-progress-track,
+.reflow-progress-hit.is-dragging .reflow-progress-track {
+  height: 12px;
+}
+
+.reflow-progress-fill {
+  height: 100%;
+  background-color: var(--accent);
+  transition: width 60ms linear, opacity 200ms ease;
+  border-radius: 0;
+}
+
+.reflow-progress-hit.is-dragging .reflow-progress-fill {
+  transition: opacity 200ms ease;
+}
+
+.reflow-progress-thumb {
+  position: absolute;
+  top: -2px;
+  bottom: 0;
+  width: 4px;
+  transform: translateX(-50%);
+  background-color: var(--ink-primary);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+  border-radius: 0;
+}
+
+.reflow-progress-hit.is-scrubbable:hover .reflow-progress-thumb,
+.reflow-progress-hit.is-dragging .reflow-progress-thumb {
+  opacity: 1;
+}
+
+.reflow-scrub-tooltip {
+  position: absolute;
+  bottom: 20px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  max-width: 240px;
+  padding: 5px 10px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--page-elevation);
+  pointer-events: none;
+  z-index: 20;
+  border-radius: 0;
+}
+
+.reflow-scrub-page {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.reflow-scrub-chapter {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  max-width: 216px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Responsive compactness for narrow windows */
+@media (max-width: 900px) {
+  .reflow-stage-area {
+    padding: 12px 14px 12px;
+  }
+
+  .reflow-running-header {
+    padding: 0 18px;
+    grid-template-columns: 1fr;
+  }
+
+  .reflow-canvas-slot {
+    margin: 14px 18px 18px;
+  }
+
+  .reflow-scroll-canvas {
+    padding: 18px 20px 40px;
+  }
+}

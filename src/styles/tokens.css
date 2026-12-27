@@ -1,0 +1,296 @@
+@import "@fontsource/literata/400.css";
+@import "@fontsource/literata/500.css";
+@import "@fontsource/literata/600.css";
+@import "@fontsource/literata/400-italic.css";
+@import "@fontsource/inter/400.css";
+@import "@fontsource/inter/500.css";
+@import "@fontsource/inter/600.css";
+
+/* Base root color-scheme fallback before theme attributes settle */
+:root {
+  color-scheme: light;
+  --font-serif: "Literata", Georgia, Cambria, "Times New Roman", serif;
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+
+  /* Strict printed straight corners everywhere */
+  --radius-none: 0px;
+
+  /* Default: Parchment & Olive (light) */
+  --bg-desk: #ede5d5;
+  --bg-rail: #e7decb;
+  --bg-surface: #f1eadc;
+  --bg-page: #efe7d8;
+  --bg-hover: #e2d7c2;
+  --bg-active: #d9cfb8;
+  --bg-backdrop: rgba(38, 33, 27, 0.36);
+
+  --ink-primary: #26211b;
+  --ink-secondary: #534a3f;
+  --ink-inverse: #f1eadc;
+
+  --accent: #4f623c;
+  --accent-hover: #3f502f;
+  --accent-soft: #dae0ce;
+  --accent-ink: #ffffff;
+
+  --border-subtle: #cfc4b0;
+  --border-strong: #8a7f6d;
+  --focus-ring: #4f623c;
+
+  --scrollbar-thumb: #8a7f6d;
+  --scrollbar-track: #e7decb;
+
+  --spine-shadow: linear-gradient(
+    90deg,
+    rgba(38, 33, 27, 0) 0%,
+    rgba(38, 33, 27, 0.08) 44%,
+    rgba(38, 33, 27, 0.22) 50%,
+    rgba(38, 33, 27, 0.08) 56%,
+    rgba(38, 33, 27, 0) 100%
+  );
+  --paper-grain: repeating-linear-gradient(
+    0deg,
+    rgba(38, 33, 27, 0.012) 0px,
+    rgba(38, 33, 27, 0.012) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+  --page-elevation: 0 1px 0 rgba(38, 33, 27, 0.14), 0 14px 36px rgba(38, 33, 27, 0.12);
+}
+
+:root[data-theme="aged-sepia"] {
+  color-scheme: light;
+  --bg-desk: #e4d4b7;
+  --bg-rail: #dcc9a8;
+  --bg-surface: #e9dbc0;
+  --bg-page: #e6d6b8;
+  --bg-hover: #d3be9a;
+  --bg-active: #c8b18a;
+  --bg-backdrop: rgba(43, 33, 24, 0.4);
+
+  --ink-primary: #2b2118;
+  --ink-secondary: #584735;
+  --ink-inverse: #e9dbc0;
+
+  --accent: #55592f;
+  --accent-hover: #444724;
+  --accent-soft: #d5d6b7;
+  --accent-ink: #ffffff;
+
+  --border-subtle: #c2b091;
+  --border-strong: #806e52;
+  --focus-ring: #55592f;
+
+  --scrollbar-thumb: #7b694e;
+  --scrollbar-track: #dcc9a8;
+
+  --spine-shadow: linear-gradient(
+    90deg,
+    rgba(43, 33, 24, 0) 0%,
+    rgba(43, 33, 24, 0.1) 44%,
+    rgba(43, 33, 24, 0.25) 50%,
+    rgba(43, 33, 24, 0.1) 56%,
+    rgba(43, 33, 24, 0) 100%
+  );
+  --page-elevation: 0 1px 0 rgba(43, 33, 24, 0.16), 0 14px 36px rgba(43, 33, 24, 0.15);
+}
+
+:root[data-theme="candlelight-dusk"] {
+  color-scheme: dark;
+  --bg-desk: #171411;
+  --bg-rail: #1c1814;
+  --bg-surface: #25201b;
+  --bg-page: #221d18;
+  --bg-hover: #302922;
+  --bg-active: #3a3128;
+  --bg-backdrop: rgba(10, 8, 6, 0.62);
+
+  --ink-primary: #eae0ce;
+  --ink-secondary: #b9ab97;
+  --ink-inverse: #1b1713;
+
+  --accent: #9bb17e;
+  --accent-hover: #b0c496;
+  --accent-soft: #2e3425;
+  --accent-ink: #171b12;
+
+  --border-subtle: #473e35;
+  --border-strong: #7b6d5d;
+  --focus-ring: #9bb17e;
+
+  --scrollbar-thumb: #7b6d5d;
+  --scrollbar-track: #1c1814;
+
+  --spine-shadow: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0) 0%,
+    rgba(0, 0, 0, 0.24) 44%,
+    rgba(0, 0, 0, 0.56) 50%,
+    rgba(0, 0, 0, 0.24) 56%,
+    rgba(0, 0, 0, 0) 100%
+  );
+  --paper-grain: repeating-linear-gradient(
+    0deg,
+    rgba(255, 245, 225, 0.014) 0px,
+    rgba(255, 245, 225, 0.014) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+  --page-elevation: 0 1px 0 rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.45);
+}
+
+:root[data-theme="midnight-ink"] {
+  color-scheme: dark;
+  --bg-desk: #0e0f0d;
+  --bg-rail: #131512;
+  --bg-surface: #1a1c19;
+  --bg-page: #181a17;
+  --bg-hover: #252823;
+  --bg-active: #2e322c;
+  --bg-backdrop: rgba(0, 0, 0, 0.68);
+
+  --ink-primary: #e7e5df;
+  --ink-secondary: #aeaea5;
+  --ink-inverse: #121411;
+
+  --accent: #95af7a;
+  --accent-hover: #abc392;
+  --accent-soft: #262e20;
+  --accent-ink: #12160f;
+
+  --border-subtle: #3a3e38;
+  --border-strong: #6d7369;
+  --focus-ring: #95af7a;
+
+  --scrollbar-thumb: #6d7369;
+  --scrollbar-track: #131512;
+
+  --spine-shadow: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0) 0%,
+    rgba(0, 0, 0, 0.28) 44%,
+    rgba(0, 0, 0, 0.62) 50%,
+    rgba(0, 0, 0, 0.28) 56%,
+    rgba(0, 0, 0, 0) 100%
+  );
+  --paper-grain: repeating-linear-gradient(
+    0deg,
+    rgba(255, 255, 255, 0.01) 0px,
+    rgba(255, 255, 255, 0.01) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+  --page-elevation: 0 1px 0 rgba(0, 0, 0, 0.48), 0 18px 44px rgba(0, 0, 0, 0.55);
+}
+
+/* Global reset & strict straight corners */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  border-radius: 0;
+}
+
+html {
+  height: 100%;
+  accent-color: var(--accent);
+  background-color: var(--bg-desk);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background-color: var(--bg-desk);
+  color: var(--ink-primary);
+}
+
+#root {
+  height: 100%;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+  border-radius: 0;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+::selection {
+  background-color: var(--accent-soft);
+  color: var(--ink-primary);
+}
+
+.olive-scroll {
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+/* Legacy fallback where scrollbar-color is unsupported */
+@supports not (scrollbar-color: auto) {
+  .olive-scroll {
+    scrollbar-width: auto;
+  }
+  .olive-scroll::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  .olive-scroll::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+  }
+  .olive-scroll::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* Forced Colors Mode accessibility safety */
+@media (forced-colors: active) {
+  :root {
+    --border-subtle: CanvasText;
+    --border-strong: CanvasText;
+    --focus-ring: Highlight;
+  }
+
+  .book-card,
+  .reader-drawer,
+  .settings-drawer,
+  .book-spread,
+  .reader-rail,
+  .desk-rail {
+    border: 1px solid CanvasText;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
