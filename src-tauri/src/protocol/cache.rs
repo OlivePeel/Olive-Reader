@@ -335,23 +335,18 @@ fn resolve_format_kind(format_str: &str, is_folder: bool) -> Option<FormatKind> 
     FormatKind::from_extension(format_str)
 }
 
-/// Stream a single archive or folder resource (`olive://book/{book_id}/{entry_path}`)
-/// with strict path traversal protection and bounded in-memory LRU caching.
-///
-/// Never unpacks archives to disk.
-pub fn stream_book_resource(
+pub struct BookStreamTarget {
+    pub abs_path: std::path::PathBuf,
+    pub format_kind: FormatKind,
+}
+
+/// Resolve the on-disk target and format for a book resource while holding the
+/// SQLite lock briefly, so callers can drop the lock before archive/CLI I/O.
+pub fn resolve_book_stream_target(
     paths: &PortablePaths,
     conn: &Connection,
-    cache: &ResourceCache,
     book_id: i64,
-    entry_path: &str,
-) -> Result<ResourcePayload, StreamResourceError> {
-    let clean_entry = decode_and_sanitize_entry_path(entry_path)?;
-
-    if let Some(cached) = cache.get(book_id, &clean_entry) {
-        return Ok(cached);
-    }
-
+) -> Result<BookStreamTarget, StreamResourceError> {
     let row: Option<(String, Option<i64>, String, i64, i64)> = conn
         .query_row(
             "SELECT relative_path, source_id, format, is_folder, missing FROM books WHERE id = ?1",
@@ -376,19 +371,52 @@ pub fn stream_book_resource(
         return Err(StreamResourceError::UnsupportedFormat(format_str));
     };
 
-    let payload = match format_kind {
+    match format_kind {
         FormatKind::Cbz
         | FormatKind::Cb7
         | FormatKind::Cbr
         | FormatKind::ImageFolder
-        | FormatKind::Epub => read_archive_entry_direct(&abs_path, format_kind, &clean_entry)?,
-        _ => {
-            return Err(StreamResourceError::UnsupportedFormat(format_str));
-        }
-    };
+        | FormatKind::Epub => Ok(BookStreamTarget {
+            abs_path,
+            format_kind,
+        }),
+        _ => Err(StreamResourceError::UnsupportedFormat(format_str)),
+    }
+}
 
-    cache.insert(book_id, &clean_entry, payload.clone());
+/// Stream a resource using an already-resolved on-disk target without holding
+/// the global SQLite mutex across archive decompression or external CLI calls.
+/// Callers are expected to check `cache.get(book_id, clean_entry)` first.
+pub fn stream_book_resource_resolved(
+    cache: &ResourceCache,
+    book_id: i64,
+    target: &BookStreamTarget,
+    clean_entry: &str,
+) -> Result<ResourcePayload, StreamResourceError> {
+    let payload = read_archive_entry_direct(&target.abs_path, target.format_kind, clean_entry)?;
+    cache.insert(book_id, clean_entry, payload.clone());
     Ok(payload)
+}
+
+/// Stream a single archive or folder resource (`olive://book/{book_id}/{entry_path}`)
+/// with strict path traversal protection and bounded in-memory LRU caching.
+///
+/// Never unpacks archives to disk.
+pub fn stream_book_resource(
+    paths: &PortablePaths,
+    conn: &Connection,
+    cache: &ResourceCache,
+    book_id: i64,
+    entry_path: &str,
+) -> Result<ResourcePayload, StreamResourceError> {
+    let clean_entry = decode_and_sanitize_entry_path(entry_path)?;
+
+    if let Some(cached) = cache.get(book_id, &clean_entry) {
+        return Ok(cached);
+    }
+
+    let target = resolve_book_stream_target(paths, conn, book_id)?;
+    stream_book_resource_resolved(cache, book_id, &target, &clean_entry)
 }
 
 #[cfg(test)]

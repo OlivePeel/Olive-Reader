@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use thiserror::Error;
 use walkdir::WalkDir;
@@ -73,9 +73,10 @@ pub fn scan_library(paths: &PortablePaths, conn: &Connection) -> Result<ScanSumm
     let mut counters = ScanCounters::default();
 
     let sources = list_library_sources(conn)?;
+    // Include both enabled and disabled sources so disabling a nested child source
+    // never causes its enabled parent source to re-index it as duplicates.
     let all_source_keys: Vec<String> = sources
         .iter()
-        .filter(|s| s.enabled)
         .map(|s| normalize_path_key(Path::new(&s.root_path)))
         .collect();
 
@@ -151,6 +152,13 @@ pub fn scan_library(paths: &PortablePaths, conn: &Connection) -> Result<ScanSumm
     })
 }
 
+fn has_cover_on_disk(paths: &PortablePaths, cover_cache_path: &Option<String>) -> bool {
+    match cover_cache_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(file_name) => paths.covers_dir.join(file_name).is_file(),
+    }
+}
+
 fn scan_single_linked_file(
     paths: &PortablePaths,
     conn: &Connection,
@@ -176,10 +184,15 @@ fn scan_single_linked_file(
     let stored_rel = format!("linked/{source_id}/{file_name}");
     let (file_size, mtime_ms) = file_fingerprint(file_path);
 
-    if let Some((_id, old_size, old_mtime, old_missing)) =
+    if let Some((_id, old_size, old_mtime, old_missing, old_cover)) =
         get_book_scan_fingerprint(conn, &stored_rel)?
     {
-        if old_missing == 0 && old_size == file_size && old_mtime == mtime_ms && mtime_ms > 0 {
+        if old_missing == 0
+            && old_size == file_size
+            && old_mtime == mtime_ms
+            && mtime_ms > 0
+            && has_cover_on_disk(paths, &old_cover)
+        {
             counters.unchanged += 1;
             counters.total += 1;
             let _ = mark_missing_for_source_except(conn, Some(source_id), &[stored_rel]);
@@ -225,7 +238,11 @@ fn scan_single_linked_file(
             counters.added += 1;
             counters.added_book_ids.push(book_id);
         }
-        UpsertOutcome::Updated => counters.updated += 1,
+        UpsertOutcome::Updated => {
+            crate::commands::book::evict_reflowable_cache(book_id);
+            crate::protocol::cache::shared_resource_cache().invalidate_book(book_id);
+            counters.updated += 1;
+        }
     }
     let missing = mark_missing_for_source_except(conn, Some(source_id), &[stored_rel])?;
     counters.missing += missing;
@@ -258,10 +275,14 @@ fn scan_root_tree(
             let stored_rel = format!("linked/{sid}/.");
             let (file_size, mtime_ms) = folder_fingerprint(root_dir);
 
-            if let Some((_id, old_size, old_mtime, old_missing)) =
+            if let Some((_id, old_size, old_mtime, old_missing, old_cover)) =
                 get_book_scan_fingerprint(conn, &stored_rel)?
             {
-                if old_missing == 0 && old_size == file_size && old_mtime == mtime_ms && mtime_ms > 0
+                if old_missing == 0
+                    && old_size == file_size
+                    && old_mtime == mtime_ms
+                    && mtime_ms > 0
+                    && has_cover_on_disk(paths, &old_cover)
                 {
                     counters.unchanged += 1;
                     counters.total += 1;
@@ -309,7 +330,11 @@ fn scan_root_tree(
                     counters.added += 1;
                     counters.added_book_ids.push(book_id);
                 }
-                UpsertOutcome::Updated => counters.updated += 1,
+                UpsertOutcome::Updated => {
+                    crate::commands::book::evict_reflowable_cache(book_id);
+                    crate::protocol::cache::shared_resource_cache().invalidate_book(book_id);
+                    counters.updated += 1;
+                }
             }
             let missing = mark_missing_for_source_except(conn, Some(sid), &[stored_rel])?;
             counters.missing += missing;
@@ -339,8 +364,19 @@ fn scan_root_tree(
         }
     }
 
+    struct DiscoveredItem {
+        path: PathBuf,
+        local_rel: String,
+        stored_rel: String,
+        is_folder: bool,
+        format: FormatKind,
+    }
+
+    let mut discovered: Vec<DiscoveredItem> = Vec::new();
     let mut seen_paths: Vec<String> = Vec::new();
 
+    // Pass 1: collect all discovered items so vanished paths can be marked missing
+    // BEFORE upserting, enabling BLAKE3 hash matching to preserve progress on moves/renames.
     for entry in WalkDir::new(root_dir)
         .min_depth(1)
         .follow_links(false)
@@ -368,61 +404,14 @@ fn scan_root_tree(
                     Some(sid) => format!("linked/{sid}/{local_rel}"),
                     None => local_rel.clone(),
                 };
-                let (file_size, mtime_ms) = folder_fingerprint(path);
-
-                // Fast path: skip hashing and cover extraction when size & mtime are unchanged.
-                if let Some((_id, old_size, old_mtime, old_missing)) =
-                    get_book_scan_fingerprint(conn, &stored_rel)?
-                {
-                    if old_missing == 0 && old_size == file_size && old_mtime == mtime_ms && mtime_ms > 0 {
-                        counters.unchanged += 1;
-                        seen_paths.push(stored_rel);
-                        continue;
-                    }
-                }
-
-                let (category_folder, series_name) =
-                    parse_hierarchy_for_mode(&local_rel, true, forced_category);
-                let title = clean_title_from_stem(
-                    path.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Untitled Chapter"),
-                );
-                let (_size, content_hash) = hash_image_folder(path);
-
-                let (book_id, outcome) = upsert_scanned_book_with_source(
-                    conn,
-                    &ScannedBookInput {
-                        title,
-                        author: None,
-                        series_name,
-                        category_folder,
-                        format: FormatKind::ImageFolder.as_str().to_string(),
-                        relative_path: stored_rel.clone(),
-                        is_folder: true,
-                        file_size,
-                        content_hash,
-                    },
-                    source_id,
-                    mtime_ms,
-                )?;
-                let _ = crate::library::metadata::enrich_book_metadata_and_cover(
-                    paths,
-                    conn,
-                    book_id,
-                    path,
-                    FormatKind::ImageFolder.as_str(),
-                    true,
-                );
-
-                match outcome {
-                    UpsertOutcome::Added => {
-                        counters.added += 1;
-                        counters.added_book_ids.push(book_id);
-                    }
-                    UpsertOutcome::Updated => counters.updated += 1,
-                }
-                seen_paths.push(stored_rel);
+                seen_paths.push(stored_rel.clone());
+                discovered.push(DiscoveredItem {
+                    path: path.to_path_buf(),
+                    local_rel,
+                    stored_rel,
+                    is_folder: true,
+                    format: FormatKind::ImageFolder,
+                });
             }
             continue;
         }
@@ -443,27 +432,64 @@ fn scan_root_tree(
             Some(sid) => format!("linked/{sid}/{local_rel}"),
             None => local_rel.clone(),
         };
-        let (file_size, mtime_ms) = file_fingerprint(path);
+        seen_paths.push(stored_rel.clone());
+        discovered.push(DiscoveredItem {
+            path: path.to_path_buf(),
+            local_rel,
+            stored_rel,
+            is_folder: false,
+            format,
+        });
+    }
 
-        // Fast path: skip BLAKE3 hashing and cover re-extraction when unchanged.
-        if let Some((_id, old_size, old_mtime, old_missing)) =
-            get_book_scan_fingerprint(conn, &stored_rel)?
+    let missing = mark_missing_for_source_except(conn, source_id, &seen_paths)?;
+    counters.missing += missing;
+
+    // Pass 2: upsert new or changed items (old vanished paths are now marked missing = 1).
+    for item in discovered {
+        let (file_size, mtime_ms) = if item.is_folder {
+            folder_fingerprint(&item.path)
+        } else {
+            file_fingerprint(&item.path)
+        };
+
+        // Fast path: skip hashing and cover extraction when size, mtime, and cover are intact.
+        if let Some((_id, old_size, old_mtime, old_missing, old_cover)) =
+            get_book_scan_fingerprint(conn, &item.stored_rel)?
         {
-            if old_missing == 0 && old_size == file_size && old_mtime == mtime_ms && mtime_ms > 0 {
+            if old_missing == 0
+                && old_size == file_size
+                && old_mtime == mtime_ms
+                && mtime_ms > 0
+                && has_cover_on_disk(paths, &old_cover)
+            {
                 counters.unchanged += 1;
-                seen_paths.push(stored_rel);
                 continue;
             }
         }
 
         let (category_folder, series_name) =
-            parse_hierarchy_for_mode(&local_rel, false, forced_category);
-        let title = clean_title_from_stem(
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Untitled"),
-        );
-        let (_size, content_hash) = hash_file_partial(path);
+            parse_hierarchy_for_mode(&item.local_rel, item.is_folder, forced_category);
+        let title = if item.is_folder {
+            clean_title_from_stem(
+                item.path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Untitled Chapter"),
+            )
+        } else {
+            clean_title_from_stem(
+                item.path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Untitled"),
+            )
+        };
+        let (_size, content_hash) = if item.is_folder {
+            hash_image_folder(&item.path)
+        } else {
+            hash_file_partial(&item.path)
+        };
 
         let (book_id, outcome) = upsert_scanned_book_with_source(
             conn,
@@ -472,9 +498,9 @@ fn scan_root_tree(
                 author: None,
                 series_name,
                 category_folder,
-                format: format.as_str().to_string(),
-                relative_path: stored_rel.clone(),
-                is_folder: false,
+                format: item.format.as_str().to_string(),
+                relative_path: item.stored_rel,
+                is_folder: item.is_folder,
                 file_size,
                 content_hash,
             },
@@ -485,9 +511,9 @@ fn scan_root_tree(
             paths,
             conn,
             book_id,
-            path,
-            format.as_str(),
-            false,
+            &item.path,
+            item.format.as_str(),
+            item.is_folder,
         );
 
         match outcome {
@@ -495,13 +521,14 @@ fn scan_root_tree(
                 counters.added += 1;
                 counters.added_book_ids.push(book_id);
             }
-            UpsertOutcome::Updated => counters.updated += 1,
+            UpsertOutcome::Updated => {
+                crate::commands::book::evict_reflowable_cache(book_id);
+                crate::protocol::cache::shared_resource_cache().invalidate_book(book_id);
+                counters.updated += 1;
+            }
         }
-        seen_paths.push(stored_rel);
     }
 
-    let missing = mark_missing_for_source_except(conn, source_id, &seen_paths)?;
-    counters.missing += missing;
     counters.total += seen_paths.len();
     Ok(())
 }

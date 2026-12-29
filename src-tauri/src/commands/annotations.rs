@@ -1,5 +1,4 @@
 use crate::commands::AppState;
-use crate::db::sync_book_fts;
 use crate::logging;
 use crate::portable::PortablePaths;
 use chrono::Utc;
@@ -35,19 +34,6 @@ pub struct BookmarkDto {
     pub anchor: String,
     pub excerpt: Option<String>,
     pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct HighlightDto {
-    pub id: i64,
-    pub book_id: i64,
-    pub color: String,
-    pub quote: String,
-    pub note: Option<String>,
-    pub anchor: String,
-    pub created_at: String,
-    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -134,7 +120,6 @@ pub struct ExportAnnotationsResult {
     pub format: String,
     pub content: String,
     pub bookmark_count: usize,
-    pub highlight_count: usize,
 }
 
 fn sanitize_reading_status(raw: &str, progress_percent: f64) -> String {
@@ -151,16 +136,6 @@ fn sanitize_reading_status(raw: &str, progress_percent: f64) -> String {
                 "unread".to_string()
             }
         }
-    }
-}
-
-fn sanitize_highlight_color(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "olive" => "olive".to_string(),
-        "ochre" => "ochre".to_string(),
-        "terracotta" => "terracotta".to_string(),
-        "slate" => "slate".to_string(),
-        _ => "olive".to_string(),
     }
 }
 
@@ -402,174 +377,6 @@ pub fn delete_bookmark_impl(conn: &Connection, bookmark_id: i64) -> Result<bool,
         .execute("DELETE FROM bookmarks WHERE id = ?1", params![bookmark_id])
         .map_err(|e| format!("failed to delete bookmark {bookmark_id}: {e}"))?;
     Ok(affected > 0)
-}
-
-pub fn list_highlights_impl(conn: &Connection, book_id: i64) -> Result<Vec<HighlightDto>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, book_id, color, quote, note, anchor, created_at, updated_at
-             FROM highlights
-             WHERE book_id = ?1
-             ORDER BY created_at DESC, id DESC",
-        )
-        .map_err(|e| format!("failed to prepare highlights query: {e}"))?;
-
-    let rows = stmt
-        .query_map(params![book_id], |r| {
-            Ok(HighlightDto {
-                id: r.get(0)?,
-                book_id: r.get(1)?,
-                color: r.get(2)?,
-                quote: r.get(3)?,
-                note: r.get(4)?,
-                anchor: r.get(5)?,
-                created_at: r.get(6)?,
-                updated_at: r.get(7)?,
-            })
-        })
-        .map_err(|e| format!("failed to query highlights: {e}"))?;
-
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("failed to read highlight rows: {e}"))
-}
-
-pub fn create_highlight_impl(
-    conn: &Connection,
-    book_id: i64,
-    color: &str,
-    quote: &str,
-    note: Option<String>,
-    anchor: &str,
-) -> Result<HighlightDto, String> {
-    ensure_book_exists(conn, book_id)?;
-
-    let clean_quote = quote.trim();
-    if clean_quote.is_empty() {
-        return Err("highlight quote cannot be empty".to_string());
-    }
-    let clean_anchor = anchor.trim();
-    if clean_anchor.is_empty() {
-        return Err("highlight anchor cannot be empty".to_string());
-    }
-
-    let clean_color = sanitize_highlight_color(color);
-    let clean_note = normalize_optional_text(note);
-    let now = Utc::now().to_rfc3339();
-
-    conn.execute(
-        "INSERT INTO highlights (book_id, color, quote, note, anchor, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-        params![
-            book_id,
-            clean_color,
-            clean_quote,
-            clean_note,
-            clean_anchor,
-            now
-        ],
-    )
-    .map_err(|e| format!("failed to create highlight: {e}"))?;
-
-    let id = conn.last_insert_rowid();
-    sync_book_fts(conn, book_id).map_err(|e| format!("failed to sync FTS index: {e}"))?;
-
-    Ok(HighlightDto {
-        id,
-        book_id,
-        color: clean_color,
-        quote: clean_quote.to_string(),
-        note: clean_note,
-        anchor: clean_anchor.to_string(),
-        created_at: now.clone(),
-        updated_at: now,
-    })
-}
-
-pub fn update_highlight_impl(
-    conn: &Connection,
-    highlight_id: i64,
-    color: &str,
-    note: Option<String>,
-) -> Result<HighlightDto, String> {
-    let existing: HighlightDto = conn
-        .query_row(
-            "SELECT id, book_id, color, quote, note, anchor, created_at, updated_at
-             FROM highlights
-             WHERE id = ?1",
-            params![highlight_id],
-            |r| {
-                Ok(HighlightDto {
-                    id: r.get(0)?,
-                    book_id: r.get(1)?,
-                    color: r.get(2)?,
-                    quote: r.get(3)?,
-                    note: r.get(4)?,
-                    anchor: r.get(5)?,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(|e| format!("failed to load highlight {highlight_id}: {e}"))?
-        .ok_or_else(|| format!("highlight not found: {highlight_id}"))?;
-
-    let clean_color = if color.trim().is_empty() {
-        existing.color.clone()
-    } else {
-        sanitize_highlight_color(color)
-    };
-    let clean_note = normalize_optional_text(note);
-    let now = Utc::now().to_rfc3339();
-
-    conn.execute(
-        "UPDATE highlights
-         SET color = ?1,
-             note = ?2,
-             updated_at = ?3
-         WHERE id = ?4",
-        params![clean_color, clean_note, now, highlight_id],
-    )
-    .map_err(|e| format!("failed to update highlight {highlight_id}: {e}"))?;
-
-    sync_book_fts(conn, existing.book_id).map_err(|e| format!("failed to sync FTS index: {e}"))?;
-
-    Ok(HighlightDto {
-        id: existing.id,
-        book_id: existing.book_id,
-        color: clean_color,
-        quote: existing.quote,
-        note: clean_note,
-        anchor: existing.anchor,
-        created_at: existing.created_at,
-        updated_at: now,
-    })
-}
-
-pub fn delete_highlight_impl(conn: &Connection, highlight_id: i64) -> Result<bool, String> {
-    let book_id: Option<i64> = conn
-        .query_row(
-            "SELECT book_id FROM highlights WHERE id = ?1",
-            params![highlight_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| format!("failed to lookup highlight {highlight_id}: {e}"))?;
-
-    let Some(bid) = book_id else {
-        return Ok(false);
-    };
-
-    let affected = conn
-        .execute("DELETE FROM highlights WHERE id = ?1", params![highlight_id])
-        .map_err(|e| format!("failed to delete highlight {highlight_id}: {e}"))?;
-
-    if affected > 0 {
-        sync_book_fts(conn, bid).map_err(|e| format!("failed to sync FTS index: {e}"))?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
 }
 
 pub fn record_reading_session_impl(
@@ -834,6 +641,8 @@ struct ExportBookSummary {
     series_name: Option<String>,
     format: String,
     relative_path: String,
+    source_id: Option<i64>,
+    source_label: Option<String>,
     reading_status: String,
     progress_percent: f64,
 }
@@ -844,7 +653,6 @@ struct ExportJsonEnvelope {
     exported_at: String,
     book: ExportBookSummary,
     bookmarks: Vec<BookmarkDto>,
-    highlights: Vec<HighlightDto>,
 }
 
 pub fn export_annotations_impl(
@@ -872,10 +680,13 @@ pub fn export_annotations_impl(
                 s.name,
                 b.format,
                 b.relative_path,
+                b.source_id,
+                ls.label,
                 b.reading_status,
                 b.progress_percent
              FROM books b
              LEFT JOIN series s ON s.id = b.series_id
+             LEFT JOIN library_sources ls ON ls.id = b.source_id
              WHERE b.id = ?1",
             params![book_id],
             |r| {
@@ -886,8 +697,10 @@ pub fn export_annotations_impl(
                     series_name: r.get(3)?,
                     format: r.get(4)?,
                     relative_path: r.get(5)?,
-                    reading_status: r.get(6)?,
-                    progress_percent: r.get(7)?,
+                    source_id: r.get(6)?,
+                    source_label: r.get(7)?,
+                    reading_status: r.get(8)?,
+                    progress_percent: r.get(9)?,
                 })
             },
         )
@@ -896,14 +709,13 @@ pub fn export_annotations_impl(
         .ok_or_else(|| format!("book not found: {book_id}"))?;
 
     let bookmarks = list_bookmarks_impl(conn, book_id)?;
-    let highlights = list_highlights_impl(conn, book_id)?;
 
     let now = Utc::now();
     let exported_at = now.to_rfc3339();
     let stamp = now.format("%Y%m%d-%H%M%S").to_string();
 
     let content = if normalized_format == "markdown" {
-        render_annotations_markdown(&book, &bookmarks, &highlights, &exported_at)
+        render_annotations_markdown(&book, &bookmarks, &exported_at)
     } else {
         let envelope = ExportJsonEnvelope {
             exported_at: exported_at.clone(),
@@ -914,11 +726,12 @@ pub fn export_annotations_impl(
                 series_name: book.series_name.clone(),
                 format: book.format.clone(),
                 relative_path: book.relative_path.clone(),
+                source_id: book.source_id,
+                source_label: book.source_label.clone(),
                 reading_status: book.reading_status.clone(),
                 progress_percent: book.progress_percent,
             },
             bookmarks: bookmarks.clone(),
-            highlights: highlights.clone(),
         };
         serde_json::to_string_pretty(&envelope)
             .map_err(|e| format!("failed to serialize annotations JSON: {e}"))?
@@ -952,14 +765,12 @@ pub fn export_annotations_impl(
         format: normalized_format.to_string(),
         content,
         bookmark_count: bookmarks.len(),
-        highlight_count: highlights.len(),
     })
 }
 
 fn render_annotations_markdown(
     book: &ExportBookSummary,
     bookmarks: &[BookmarkDto],
-    highlights: &[HighlightDto],
     exported_at: &str,
 ) -> String {
     let mut md = String::new();
@@ -975,12 +786,22 @@ fn render_annotations_markdown(
         "- **Progress:** {:.1}% ({})\n",
         book.progress_percent, book.reading_status
     ));
-    md.push_str(&format!("- **Library Path:** `./library/{}`\n", book.relative_path));
+    if book.source_id.is_some() {
+        let label = book.source_label.as_deref().unwrap_or("External Folder");
+        let inner = book
+            .relative_path
+            .strip_prefix("linked/")
+            .and_then(|rest| rest.split_once('/').map(|(_, p)| p))
+            .unwrap_or(&book.relative_path);
+        md.push_str(&format!("- **Library Path:** Linked ({label}): `{inner}`\n"));
+    } else {
+        md.push_str(&format!("- **Library Path:** `./library/{}`\n", book.relative_path));
+    }
     md.push_str(&format!("- **Exported:** {exported_at}\n\n"));
 
     md.push_str("## Bookmarks\n\n");
     if bookmarks.is_empty() {
-        md.push_str("_No bookmarks recorded._\n\n");
+        md.push_str("_No bookmarks recorded._\n");
     } else {
         for bm in bookmarks {
             md.push_str(&format!("- **{}** (`{}`)", bm.label, bm.anchor));
@@ -988,28 +809,6 @@ fn render_annotations_markdown(
                 md.push_str(&format!(" — {}", excerpt.replace('\n', " ")));
             }
             md.push_str(&format!(" _{}_\n", bm.created_at));
-        }
-        md.push('\n');
-    }
-
-    md.push_str("## Highlights & Notes\n\n");
-    if highlights.is_empty() {
-        md.push_str("_No highlights recorded._\n");
-    } else {
-        for hl in highlights {
-            md.push_str(&format!(
-                "### [{}] `{}`\n\n",
-                hl.color.to_uppercase(),
-                hl.anchor
-            ));
-            for line in hl.quote.lines() {
-                md.push_str(&format!("> {line}\n"));
-            }
-            md.push('\n');
-            if let Some(ref note) = hl.note {
-                md.push_str(&format!("**Note:** {note}\n\n"));
-            }
-            md.push_str(&format!("_Saved: {}_\n\n", hl.updated_at));
         }
     }
 
@@ -1118,60 +917,6 @@ pub fn delete_bookmark(
 }
 
 #[tauri::command]
-pub fn list_highlights(
-    state: State<'_, AppState>,
-    book_id: i64,
-) -> Result<Vec<HighlightDto>, String> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| "database lock poisoned".to_string())?;
-    list_highlights_impl(&guard, book_id)
-}
-
-#[tauri::command]
-pub fn create_highlight(
-    state: State<'_, AppState>,
-    book_id: i64,
-    color: String,
-    quote: String,
-    note: Option<String>,
-    anchor: String,
-) -> Result<HighlightDto, String> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| "database lock poisoned".to_string())?;
-    create_highlight_impl(&guard, book_id, &color, &quote, note, &anchor)
-}
-
-#[tauri::command]
-pub fn update_highlight(
-    state: State<'_, AppState>,
-    highlight_id: i64,
-    color: String,
-    note: Option<String>,
-) -> Result<HighlightDto, String> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| "database lock poisoned".to_string())?;
-    update_highlight_impl(&guard, highlight_id, &color, note)
-}
-
-#[tauri::command]
-pub fn delete_highlight(
-    state: State<'_, AppState>,
-    highlight_id: i64,
-) -> Result<bool, String> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| "database lock poisoned".to_string())?;
-    delete_highlight_impl(&guard, highlight_id)
-}
-
-#[tauri::command]
 pub fn record_reading_session(
     state: State<'_, AppState>,
     book_id: i64,
@@ -1215,8 +960,8 @@ pub fn export_annotations(
         .map_err(|_| "database lock poisoned".to_string())?;
     let result = export_annotations_impl(&state.paths, &guard, book_id, &format)?;
     logging::info(&format!(
-        "Exported {} annotations for book {} to {}",
-        result.bookmark_count + result.highlight_count,
+        "Exported {} bookmarks for book {} to {}",
+        result.bookmark_count,
         book_id,
         result.file_path
     ));
@@ -1226,7 +971,7 @@ pub fn export_annotations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{list_books, open_and_migrate, upsert_scanned_book, BookListQuery, ScannedBookInput};
+    use crate::db::{open_and_migrate, upsert_scanned_book, ScannedBookInput};
     use std::path::PathBuf;
 
     fn setup_test_env() -> (tempfile::TempDir, PortablePaths, Connection, i64) {
@@ -1291,86 +1036,6 @@ mod tests {
     }
 
     #[test]
-    fn highlights_crud_updates_fts5_search_index() {
-        let (_tmp, _paths, conn, book_id) = setup_test_env();
-
-        let hl = create_highlight_impl(
-            &conn,
-            book_id,
-            "ochre",
-            "Light enters diagonally through clerestory panes.",
-            Some("Remember to check heliotropic glazing details.".to_string()),
-            "pdf:page:9",
-        )
-        .expect("create highlight");
-        assert_eq!(hl.color, "ochre");
-
-        // FTS5 search must find both quote and note tokens.
-        let hits_quote = list_books(
-            &conn,
-            &BookListQuery {
-                search: Some("clerestory".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("fts quote search");
-        assert_eq!(hits_quote.len(), 1);
-        assert_eq!(hits_quote[0].id, book_id);
-
-        let hits_note = list_books(
-            &conn,
-            &BookListQuery {
-                search: Some("heliotropic".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("fts note search");
-        assert_eq!(hits_note.len(), 1);
-
-        // Update highlight note & color; FTS5 should index new word and drop old word.
-        let updated = update_highlight_impl(
-            &conn,
-            hl.id,
-            "terracotta",
-            Some("Cross-reference Victorian conservatories.".to_string()),
-        )
-        .expect("update highlight");
-        assert_eq!(updated.color, "terracotta");
-
-        let hits_old = list_books(
-            &conn,
-            &BookListQuery {
-                search: Some("heliotropic".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("fts old note");
-        assert!(hits_old.is_empty());
-
-        let hits_new = list_books(
-            &conn,
-            &BookListQuery {
-                search: Some("conservatories".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("fts new note");
-        assert_eq!(hits_new.len(), 1);
-
-        // Delete highlight; FTS5 should drop the quote too.
-        assert!(delete_highlight_impl(&conn, hl.id).expect("delete highlight"));
-        let hits_deleted = list_books(
-            &conn,
-            &BookListQuery {
-                search: Some("clerestory".to_string()),
-                ..Default::default()
-            },
-        )
-        .expect("fts deleted");
-        assert!(hits_deleted.is_empty());
-    }
-
-    #[test]
     fn reading_stats_compute_pages_and_book_counts() {
         let (_tmp, _paths, conn, book_id) = setup_test_env();
 
@@ -1424,24 +1089,12 @@ mod tests {
             Some("Frontispiece elevation".to_string()),
         )
         .expect("bookmark");
-        create_highlight_impl(
-            &conn,
-            book_id,
-            "slate",
-            "Structure and daylight belong to a single grammar.",
-            Some("Core thesis".to_string()),
-            "pdf:page:4",
-        )
-        .expect("highlight");
 
         let md = export_annotations_impl(&paths, &conn, book_id, "markdown").expect("md export");
         assert_eq!(md.format, "markdown");
         assert_eq!(md.bookmark_count, 1);
-        assert_eq!(md.highlight_count, 1);
         assert!(md.content.contains("# Notes on Botanical Architecture"));
         assert!(md.content.contains("Opening Plate"));
-        assert!(md.content.contains("Structure and daylight belong to a single grammar."));
-        assert!(md.content.contains("Core thesis"));
 
         let md_path = PathBuf::from(&md.file_path);
         assert!(md_path.is_file());
@@ -1452,7 +1105,6 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&js.content).expect("valid json");
         assert_eq!(parsed["book"]["title"], "Notes on Botanical Architecture");
         assert_eq!(parsed["bookmarks"].as_array().map(|a| a.len()), Some(1));
-        assert_eq!(parsed["highlights"].as_array().map(|a| a.len()), Some(1));
 
         let js_path = PathBuf::from(&js.file_path);
         assert!(js_path.is_file());

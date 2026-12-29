@@ -40,6 +40,7 @@ export interface SeriesViewProps {
   books?: BookListItem[];
   viewMode?: ViewMode;
   coverVersion?: number;
+  dataVersion?: number;
   onBack: () => void;
   onOpenBook: (book: BookListItem) => void;
   onEditBook?: (book: BookListItem) => void;
@@ -108,6 +109,7 @@ export function SeriesView({
   books: providedBooks,
   viewMode = "grid",
   coverVersion,
+  dataVersion,
   onBack,
   onOpenBook,
   onEditBook,
@@ -129,6 +131,12 @@ export function SeriesView({
   }, [series.id, coverVersion]);
 
   useEffect(() => {
+    setFetchedBooks([]);
+    setLoading(providedBooks === undefined);
+    setError(null);
+  }, [series.id, providedBooks]);
+
+  useEffect(() => {
     if (providedBooks !== undefined) {
       setLoading(false);
       setError(null);
@@ -136,7 +144,6 @@ export function SeriesView({
     }
 
     let cancelled = false;
-    setLoading((prev) => (fetchedBooks.length === 0 ? true : prev));
     setError(null);
 
     (async () => {
@@ -170,8 +177,7 @@ export function SeriesView({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [series.id, providedBooks, coverVersion]);
+  }, [series.id, providedBooks, coverVersion, dataVersion]);
 
   const sortedBooks = useMemo(() => {
     const source = providedBooks ?? fetchedBooks;
@@ -213,6 +219,7 @@ export function SeriesView({
     if (entries.length === 0 || updatingProgress) return;
     setUpdatingProgress(true);
     setError(null);
+    const snapshot = fetchedBooks;
     const byId = new Map(entries.map((e) => [e.bookId, e]));
     setFetchedBooks((prev) =>
       prev.map((b) => {
@@ -229,6 +236,7 @@ export function SeriesView({
       await batchUpdateReadingProgress(entries);
       onProgressUpdated?.();
     } catch (err) {
+      setFetchedBooks(snapshot);
       setError(
         err instanceof Error ? err.message : "Failed to update reading progress."
       );
@@ -249,11 +257,17 @@ export function SeriesView({
   };
 
   const handleMarkSeriesThrough = (throughIndex: number) => {
-    const entries: BatchReadingProgressEntry[] = sortedBooks.map((b, idx) =>
-      throughIndex >= 0 && idx <= throughIndex
-        ? { bookId: b.id, readingStatus: "completed", progressPercent: 100 }
-        : { bookId: b.id, readingStatus: "unread", progressPercent: 0 }
-    );
+    const entries: BatchReadingProgressEntry[] = [];
+    sortedBooks.forEach((b, idx) => {
+      if (throughIndex >= 0 && idx <= throughIndex) {
+        if (b.readingStatus !== "completed") {
+          entries.push({ bookId: b.id, readingStatus: "completed", progressPercent: 100 });
+        }
+      } else if (b.readingStatus === "completed") {
+        // Only reset completed volumes after throughIndex; preserve in-progress reading positions.
+        entries.push({ bookId: b.id, readingStatus: "unread", progressPercent: 0 });
+      }
+    });
     void applyProgressEntries(entries);
   };
 
@@ -264,7 +278,7 @@ export function SeriesView({
         if (i === lastCompleted + 1) {
           lastCompleted = i;
         } else {
-          return "";
+          return "__custom__";
         }
       }
     }
@@ -486,12 +500,18 @@ export function SeriesView({
                     disabled={updatingProgress}
                     onChange={(e) => {
                       const val = e.target.value;
+                      if (val === "__custom__") return;
                       handleMarkSeriesThrough(
                         val === "" ? -1 : Number.parseInt(val, 10)
                       );
                     }}
                   >
                     <option value="">None (all unread)</option>
+                    {seriesThroughValue === "__custom__" && (
+                      <option value="__custom__" disabled>
+                        Custom selection
+                      </option>
+                    )}
                     {sortedBooks.map((vol, idx) => (
                       <option key={vol.id} value={String(idx)}>
                         {formatVolumeBadge(vol.volumeNumber, idx)} — {vol.title}

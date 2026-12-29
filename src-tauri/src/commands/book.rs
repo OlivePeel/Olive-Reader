@@ -74,6 +74,7 @@ struct CachedBookEntry {
     book_id: i64,
     abs_path: PathBuf,
     file_len: u64,
+    mtime_ms: i64,
     handle: Arc<OpenReflowable>,
 }
 
@@ -81,6 +82,13 @@ static REFLOWABLE_CACHE: OnceLock<Mutex<Vec<CachedBookEntry>>> = OnceLock::new()
 
 fn cache_lock() -> &'static Mutex<Vec<CachedBookEntry>> {
     REFLOWABLE_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Evict any cached open handle (releasing open Windows EPUB file handles before delete/move).
+pub fn evict_reflowable_cache(book_id: i64) {
+    if let Ok(mut guard) = cache_lock().lock() {
+        guard.retain(|e| e.book_id != book_id);
+    }
 }
 
 struct BookDbLookup {
@@ -140,19 +148,23 @@ fn get_or_open_reflowable(
     abs_path: &Path,
     format: &str,
 ) -> Result<Arc<OpenReflowable>, String> {
-    let file_len = fs::metadata(abs_path)
-        .map_err(|e| format!("unable to access book file {}: {e}", abs_path.display()))?
-        .len();
+    let meta = fs::metadata(abs_path)
+        .map_err(|e| format!("unable to access book file {}: {e}", abs_path.display()))?;
+    let file_len = meta.len();
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
 
     if let Ok(mut guard) = cache_lock().lock() {
-        if let Some(pos) = guard
-            .iter()
-            .position(|entry| {
-                entry.book_id == book_id
-                    && entry.abs_path == abs_path
-                    && entry.file_len == file_len
-            })
-        {
+        if let Some(pos) = guard.iter().position(|entry| {
+            entry.book_id == book_id
+                && entry.abs_path == abs_path
+                && entry.file_len == file_len
+                && entry.mtime_ms == mtime_ms
+        }) {
             let entry = guard.remove(pos);
             let handle = Arc::clone(&entry.handle);
             guard.push(entry);
@@ -172,6 +184,7 @@ fn get_or_open_reflowable(
             book_id,
             abs_path: abs_path.to_path_buf(),
             file_len,
+            mtime_ms,
             handle: Arc::clone(&handle),
         });
     }

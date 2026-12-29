@@ -33,6 +33,9 @@ export interface FolderAssignmentModalProps {
   shelves: ShelfSummary[];
   initialShelfValue: string;
   initialNewShelfName: string;
+  defaultCopyCategorySlug?: string | null;
+  defaultCopyCustomCategoryName?: string | null;
+  defaultCopySeriesName?: string | null;
   isBusy: boolean;
   errorMessage: string | null;
   onCancel: () => void;
@@ -62,6 +65,9 @@ export function FolderAssignmentModal({
   shelves,
   initialShelfValue,
   initialNewShelfName,
+  defaultCopyCategorySlug,
+  defaultCopyCustomCategoryName,
+  defaultCopySeriesName,
   isBusy,
   errorMessage,
   onCancel,
@@ -157,13 +163,32 @@ export function FolderAssignmentModal({
     path: string,
     patch: Partial<RowTargetState>
   ) => {
-    setFolderStates((prev) => ({
-      ...prev,
-      [path]: {
-        ...(prev[path] ?? { checked: true, target: defaultSlug, customName: "" }),
-        ...patch,
-      },
-    }));
+    setFolderStates((prev) => {
+      const next: Record<string, RowTargetState> = {
+        ...prev,
+        [path]: {
+          ...(prev[path] ?? { checked: true, target: defaultSlug, customName: "" }),
+          ...patch,
+        },
+      };
+      if (typeof patch.checked === "boolean") {
+        const cascade = (parentPath: string, checkedVal: boolean) => {
+          for (const kid of childrenMap.get(parentPath) ?? []) {
+            next[kid.path] = {
+              ...(next[kid.path] ?? {
+                checked: checkedVal,
+                target: INHERIT_SENTINEL,
+                customName: "",
+              }),
+              checked: checkedVal,
+            };
+            cascade(kid.path, checkedVal);
+          }
+        };
+        cascade(path, patch.checked);
+      }
+      return next;
+    });
   };
 
   const updateFileState = (path: string, patch: Partial<RowTargetState>) => {
@@ -315,7 +340,8 @@ export function FolderAssignmentModal({
 
         const emitFolder = (
           node: DetectedFolderNode,
-          inheritedSpec: { categorySlug: string | null; createCategoryName: string | null }
+          inheritedSpec: { categorySlug: string | null; createCategoryName: string | null },
+          parentWasLinked: boolean
         ) => {
           const st = folderStates[node.path];
           if (!st?.checked) return;
@@ -325,7 +351,8 @@ export function FolderAssignmentModal({
               ? inheritedSpec
               : resolveCategorySpec(st.target, st.customName, node.name, node.name);
 
-          const isSeparateSource = node.depth === 0 || st.target !== INHERIT_SENTINEL;
+          const isSeparateSource =
+            !parentWasLinked || node.depth === 0 || st.target !== INHERIT_SENTINEL;
           const anyUncheckedBelow = hasUncheckedDescendant(node.path);
 
           if (!anyUncheckedBelow) {
@@ -341,7 +368,7 @@ export function FolderAssignmentModal({
             // Still recurse so any nested child explicitly split to its own category is emitted.
             // The scanner automatically prunes those more-specific sources from the parent.
             for (const kid of childrenMap.get(node.path) ?? []) {
-              emitFolder(kid, effectiveSpec);
+              emitFolder(kid, effectiveSpec, true);
             }
           } else {
             // Some descendant is unchecked: never link this folder wholesale,
@@ -356,14 +383,18 @@ export function FolderAssignmentModal({
               });
             }
             for (const kid of childrenMap.get(node.path) ?? []) {
-              emitFolder(kid, effectiveSpec);
+              emitFolder(kid, effectiveSpec, false);
             }
           }
         };
 
         for (const node of inspection.folders) {
           if (node.depth === 0) {
-            emitFolder(node, { categorySlug: defaultSlug, createCategoryName: null });
+            emitFolder(
+              node,
+              { categorySlug: defaultSlug, createCategoryName: null },
+              false
+            );
           }
         }
 
@@ -389,6 +420,20 @@ export function FolderAssignmentModal({
       } else {
         const items: CopyLibraryItemInput[] = [];
 
+        const hasSplitOrUncheckedDescendant = (folderPath: string): boolean => {
+          const kids = childrenMap.get(folderPath) ?? [];
+          for (const k of kids) {
+            const ks = folderStates[k.path];
+            if (!ks?.checked || ks.target !== INHERIT_SENTINEL) {
+              return true;
+            }
+            if (hasSplitOrUncheckedDescendant(k.path)) {
+              return true;
+            }
+          }
+          return false;
+        };
+
         const emitCopyFolder = (
           node: DetectedFolderNode,
           inheritedSpec: { categorySlug: string | null; createCategoryName: string | null }
@@ -402,16 +447,14 @@ export function FolderAssignmentModal({
               : resolveCategorySpec(st.target, st.customName, node.name, node.name);
 
           const kids = childrenMap.get(node.path) ?? [];
-          const hasSplitOrUncheckedChild = kids.some((k) => {
-            const ks = folderStates[k.path];
-            return !ks?.checked || ks.target !== INHERIT_SENTINEL || hasUncheckedDescendant(k.path);
-          });
+          const hasSplitOrUncheckedChild = hasSplitOrUncheckedDescendant(node.path);
 
           if (!hasSplitOrUncheckedChild) {
             items.push({
               path: node.path,
               categorySlug: effectiveSpec.categorySlug,
               createCategoryName: effectiveSpec.createCategoryName,
+              seriesName: node.depth > 0 ? node.name : defaultCopySeriesName?.trim() || null,
             });
           } else {
             for (const f of node.directFiles) {
@@ -419,6 +462,7 @@ export function FolderAssignmentModal({
                 path: f.path,
                 categorySlug: effectiveSpec.categorySlug,
                 createCategoryName: effectiveSpec.createCategoryName,
+                seriesName: node.depth > 0 ? node.name : defaultCopySeriesName?.trim() || null,
               });
             }
             for (const kid of kids) {
@@ -427,9 +471,14 @@ export function FolderAssignmentModal({
           }
         };
 
+        const copyDefaultSpec =
+          defaultCopyCustomCategoryName?.trim()
+            ? { categorySlug: null, createCategoryName: defaultCopyCustomCategoryName.trim() }
+            : { categorySlug: defaultCopyCategorySlug ?? defaultSlug, createCategoryName: null };
+
         for (const node of inspection.folders) {
           if (node.depth === 0) {
-            emitCopyFolder(node, { categorySlug: defaultSlug, createCategoryName: null });
+            emitCopyFolder(node, copyDefaultSpec);
           }
         }
 
@@ -441,6 +490,7 @@ export function FolderAssignmentModal({
             path: f.path,
             categorySlug: spec.categorySlug,
             createCategoryName: spec.createCategoryName,
+            seriesName: defaultCopySeriesName?.trim() || null,
           });
         }
 
@@ -457,8 +507,22 @@ export function FolderAssignmentModal({
   };
 
   const displayError = localError ?? errorMessage;
-  const checkedFolderCount = inspection.folders.filter(
-    (f) => folderStates[f.path]?.checked
+  const folderByPath = useMemo(
+    () => new Map(inspection.folders.map((f) => [f.path, f])),
+    [inspection.folders]
+  );
+
+  const isEffectivelyChecked = (folderPath: string): boolean => {
+    let cur: DetectedFolderNode | undefined = folderByPath.get(folderPath);
+    while (cur) {
+      if (!folderStates[cur.path]?.checked) return false;
+      cur = cur.parentPath ? folderByPath.get(cur.parentPath) : undefined;
+    }
+    return true;
+  };
+
+  const checkedFolderCount = inspection.folders.filter((f) =>
+    isEffectivelyChecked(f.path)
   ).length;
   const checkedFileCount = inspection.standaloneFiles.filter(
     (f) => fileStates[f.path]?.checked

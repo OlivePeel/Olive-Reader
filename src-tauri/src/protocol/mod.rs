@@ -3,7 +3,7 @@ pub mod cache;
 use crate::library::fonts::{read_custom_font_bytes, FontError};
 use crate::portable::PortablePaths;
 use crate::protocol::cache::{
-    decode_and_sanitize_entry_path, shared_resource_cache, stream_book_resource,
+    decode_and_sanitize_entry_path, shared_resource_cache,
 };
 use rusqlite::Connection;
 use std::fs;
@@ -135,14 +135,30 @@ pub fn handle_request(
                 return bytes_response(StatusCode::OK, &cached.mime_type, cached.bytes);
             }
 
-            let Ok(guard) = db.lock() else {
-                return json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    r#"{"error":"database lock poisoned"}"#,
-                );
+            let target = {
+                let Ok(guard) = db.lock() else {
+                    return json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        r#"{"error":"database lock poisoned"}"#,
+                    );
+                };
+                match crate::protocol::cache::resolve_book_stream_target(paths, &guard, book_id) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        return json_response(
+                            err.status_code(),
+                            &format!(r#"{{"error":"{}"}}"#, escape_json(&err.to_string())),
+                        );
+                    }
+                }
             };
 
-            match stream_book_resource(paths, &guard, cache, book_id, entry_path) {
+            match crate::protocol::cache::stream_book_resource_resolved(
+                cache,
+                book_id,
+                &target,
+                &clean_entry,
+            ) {
                 Ok(payload) => bytes_response(StatusCode::OK, &payload.mime_type, payload.bytes),
                 Err(err) => json_response(
                     err.status_code(),

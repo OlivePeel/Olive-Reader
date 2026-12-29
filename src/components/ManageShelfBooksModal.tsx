@@ -48,6 +48,7 @@ export function ManageShelfBooksModal({
     setCategoryFilter("all");
     setErrorMsg(null);
     setFailedThumbIds({});
+    setSaving(false);
     setLoading(true);
 
     listBooks({ sort: "title", limit: 2000 })
@@ -126,6 +127,7 @@ export function ManageShelfBooksModal({
       onSaved();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
       setSaving(false);
     }
   };

@@ -1,6 +1,5 @@
 pub mod commands;
 pub mod db;
-pub mod dictionary;
 pub mod formats;
 pub mod library;
 pub mod logging;
@@ -112,16 +111,9 @@ pub fn run(paths: PortablePaths) {
             commands::annotations::list_bookmarks,
             commands::annotations::create_bookmark,
             commands::annotations::delete_bookmark,
-            commands::annotations::list_highlights,
-            commands::annotations::create_highlight,
-            commands::annotations::update_highlight,
-            commands::annotations::delete_highlight,
             commands::annotations::record_reading_session,
             commands::annotations::get_reading_stats,
             commands::annotations::export_annotations,
-            // Offline-first dictionary
-            commands::dictionary::lookup_word,
-            commands::dictionary::list_custom_dictionaries,
         ])
         .setup(move |app| {
             // Create the single main window explicitly with an isolated data_directory

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   AlertTriangle,
@@ -232,9 +232,15 @@ export function ImportDropOverlay({
     [categories]
   );
 
-  // Reset feedback and hydrate pre-dropped paths when opened.
+  const prevOpenRef = useRef(false);
+
+  // Reset feedback and hydrate pre-dropped paths only on open transition (false -> true)
+  // so creating a new category inside the overlay never wipes state or re-opens assignment.
   useEffect(() => {
-    if (!open) return;
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!open || wasOpen) return;
+
     setMode("link");
     setErrorMessage(null);
     setImportResult(null);
@@ -244,6 +250,10 @@ export function ImportDropOverlay({
     setLinkMode("category");
     setAssignmentOpen(false);
     setAssignmentInspection(null);
+    setQueuedPaths([]);
+    setSeriesName("");
+    setCustomCategoryName("");
+    setIsDragHover(false);
     setSelectedCategory(
       defaultCategoryFolder || categories[0]?.folderName || "Books"
     );
@@ -540,15 +550,23 @@ export function ImportDropOverlay({
         const singleFile = result.standaloneFiles[0];
         if (singleFile) {
           setLinkMode("file");
-          const effectiveSlug = singleFile.suggestedCategorySlug ?? linkCategorySlug;
-          setLinkCategorySlug(effectiveSlug);
+          if (linkCategorySlug === CREATE_NEW_SENTINEL && !linkCustomCategoryName.trim()) {
+            setErrorMessage("Please enter a name for the new library folder.");
+            setIsBusy(false);
+            return;
+          }
           setIsBusy(false);
           await executeBatchLink(
             [
               {
                 path: singleFile.path,
                 mode: "file",
-                categorySlug: effectiveSlug,
+                categorySlug:
+                  linkCategorySlug === CREATE_NEW_SENTINEL ? null : linkCategorySlug,
+                createCategoryName:
+                  linkCategorySlug === CREATE_NEW_SENTINEL
+                    ? linkCustomCategoryName.trim()
+                    : null,
                 label: singleFile.name,
               },
             ],
@@ -602,12 +620,21 @@ export function ImportDropOverlay({
     }
 
     if (queuedPaths.length > 1 && isTauriRuntime()) {
-      const inspected = await inspectImportSelection(queuedPaths);
-      if (inspected.needsFolderAssignmentPopup) {
-        setAssignmentMode("copy");
-        setAssignmentInspection(inspected);
-        setAssignmentOpen(true);
+      setIsBusy(true);
+      setErrorMessage(null);
+      try {
+        const inspected = await inspectImportSelection(queuedPaths);
+        if (inspected.needsFolderAssignmentPopup) {
+          setAssignmentMode("copy");
+          setAssignmentInspection(inspected);
+          setAssignmentOpen(true);
+          return;
+        }
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
         return;
+      } finally {
+        setIsBusy(false);
       }
     }
 
@@ -1372,6 +1399,13 @@ export function ImportDropOverlay({
           shelves={shelves}
           initialShelfValue={selectedShelfValue}
           initialNewShelfName={newShelfName}
+          defaultCopyCategorySlug={
+            isCreatingNewCategory
+              ? null
+              : categories.find((c) => c.folderName === effectiveCategoryFolder)?.slug ?? null
+          }
+          defaultCopyCustomCategoryName={isCreatingNewCategory ? effectiveCategoryFolder : null}
+          defaultCopySeriesName={seriesName.trim() || null}
           isBusy={isBusy}
           errorMessage={errorMessage}
           onCancel={() => {

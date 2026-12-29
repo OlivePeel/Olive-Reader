@@ -12,7 +12,6 @@ import {
   type CopyLibraryItemInput,
   type DeleteCategoryResult,
   type ExportAnnotationsResult,
-  type HighlightDto,
   type LibrarySourceDto,
   type LibrarySourceMode,
   type LinkLibraryItemInput,
@@ -50,7 +49,6 @@ const PREVIEW_PATHS: PortablePathsDto = {
   settingsPath: "./OliveReader/data/settings.json",
   coversDir: "./OliveReader/data/cache/covers",
   fontsDir: "./OliveReader/data/fonts",
-  dictionariesDir: "./OliveReader/data/dictionaries",
   logsDir: "./OliveReader/data/logs",
   webviewDir: "./OliveReader/data/webview",
   isDevMode: true,
@@ -108,6 +106,11 @@ export async function pickBookFilesDialog(): Promise<string[]> {
 export async function inspectImportSelection(
   paths: string[]
 ): Promise<SelectionInspectionResult> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("This action requires the Olive Reader desktop app.")
+    );
+  }
   return invoke<SelectionInspectionResult>("inspect_import_selection", {
     paths,
   });
@@ -116,12 +119,22 @@ export async function inspectImportSelection(
 export async function linkLibraryItemsBatch(
   items: LinkLibraryItemInput[]
 ): Promise<BatchLinkResult> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("This action requires the Olive Reader desktop app.")
+    );
+  }
   return invoke<BatchLinkResult>("link_library_items_batch", { items });
 }
 
 export async function copyLibraryItemsBatch(
   items: CopyLibraryItemInput[]
 ): Promise<BatchCopyResult> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("This action requires the Olive Reader desktop app.")
+    );
+  }
   return invoke<BatchCopyResult>("copy_library_items_batch", { items });
 }
 
@@ -138,6 +151,11 @@ export async function addLibrarySource(params: {
   categorySlug?: string | null;
   label?: string | null;
 }): Promise<LibrarySourceDto> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("This action requires the Olive Reader desktop app.")
+    );
+  }
   return invoke<LibrarySourceDto>("add_library_source", {
     path: params.path,
     mode: params.mode,
@@ -157,6 +175,11 @@ export async function toggleLibrarySource(
   sourceId: number,
   enabled: boolean
 ): Promise<LibrarySourceDto> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("This action requires the Olive Reader desktop app.")
+    );
+  }
   return invoke<LibrarySourceDto>("toggle_library_source", {
     sourceId,
     enabled,
@@ -301,6 +324,11 @@ export async function createCustomCategory(
   name: string,
   icon?: string | null
 ): Promise<CategorySummary> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("This action requires the Olive Reader desktop app.")
+    );
+  }
   return invoke<CategorySummary>("create_custom_category", {
     name,
     icon: icon ?? null,
@@ -312,6 +340,11 @@ export async function updateCategory(
   name: string,
   icon?: string | null
 ): Promise<CategorySummary> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("This action requires the Olive Reader desktop app.")
+    );
+  }
   return invoke<CategorySummary>("update_category", {
     categoryId,
     name,
@@ -322,6 +355,11 @@ export async function updateCategory(
 export async function deleteCustomCategory(
   categoryId: number
 ): Promise<DeleteCategoryResult> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("This action requires the Olive Reader desktop app.")
+    );
+  }
   return invoke<DeleteCategoryResult>("delete_custom_category", {
     categoryId,
   });
@@ -382,74 +420,6 @@ export async function deleteBookmark(bookmarkId: number): Promise<boolean> {
   return invoke<boolean>("delete_bookmark", { bookmarkId });
 }
 
-export async function listHighlights(bookId: number): Promise<HighlightDto[]> {
-  if (!isTauriRuntime()) {
-    return [];
-  }
-  return invoke<HighlightDto[]>("list_highlights", { bookId });
-}
-
-export async function createHighlight(
-  bookId: number,
-  color: string,
-  quote: string,
-  note: string | null,
-  anchor: string
-): Promise<HighlightDto> {
-  if (!isTauriRuntime()) {
-    const now = new Date().toISOString();
-    return {
-      id: Date.now(),
-      bookId,
-      color,
-      quote,
-      note,
-      anchor,
-      createdAt: now,
-      updatedAt: now,
-    };
-  }
-  return invoke<HighlightDto>("create_highlight", {
-    bookId,
-    color,
-    quote,
-    note,
-    anchor,
-  });
-}
-
-export async function updateHighlight(
-  highlightId: number,
-  color: string,
-  note: string | null
-): Promise<HighlightDto> {
-  if (!isTauriRuntime()) {
-    const now = new Date().toISOString();
-    return {
-      id: highlightId,
-      bookId: 0,
-      color,
-      quote: "",
-      note,
-      anchor: "",
-      createdAt: now,
-      updatedAt: now,
-    };
-  }
-  return invoke<HighlightDto>("update_highlight", {
-    highlightId,
-    color,
-    note,
-  });
-}
-
-export async function deleteHighlight(highlightId: number): Promise<boolean> {
-  if (!isTauriRuntime()) {
-    return true;
-  }
-  return invoke<boolean>("delete_highlight", { highlightId });
-}
-
 export async function recordReadingSession(
   bookId: number,
   startedAt: string,
@@ -492,6 +462,11 @@ export async function exportAnnotations(
   bookId: number,
   format: "markdown" | "json"
 ): Promise<ExportAnnotationsResult> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("This action requires the Olive Reader desktop app.")
+    );
+  }
   return invoke<ExportAnnotationsResult>("export_annotations", {
     bookId,
     format,
@@ -527,7 +502,16 @@ export function formatFileSize(bytes: number): string {
 export const MOUSE_BACK_BUTTON = 3;
 export const MOUSE_FORWARD_BUTTON = 4;
 
-const MODIFIER_ONLY_KEYS = new Set(["Control", "Shift", "Alt", "Meta"]);
+const MODIFIER_ONLY_KEYS = new Set([
+  "Control",
+  "Shift",
+  "Alt",
+  "Meta",
+  "AltGraph",
+  "Dead",
+  "Process",
+  "Unidentified",
+]);
 
 export function formatShortcutEvent(event: KeyboardEvent): string | null {
   if (MODIFIER_ONLY_KEYS.has(event.key)) {
@@ -536,7 +520,12 @@ export function formatShortcutEvent(event: KeyboardEvent): string | null {
   const parts: string[] = [];
   if (event.ctrlKey || event.metaKey) parts.push("Ctrl");
   if (event.altKey) parts.push("Alt");
-  if (event.shiftKey && event.key.length > 1) parts.push("Shift");
+  if (
+    event.shiftKey &&
+    (event.key.length > 1 || event.key === " " || /^[a-zA-Z]$/.test(event.key))
+  ) {
+    parts.push("Shift");
+  }
 
   let keyName = event.key;
   if (keyName === " ") {
@@ -616,11 +605,19 @@ export function matchesAnyMouseShortcut(
   return combos.some((combo) => matchesMouseShortcut(event, combo));
 }
 
-export function isModalOverlayOpen(): boolean {
+export function isModalOverlayOpen(options?: {
+  includeReaderDrawer?: boolean;
+}): boolean {
   if (typeof document === "undefined") return false;
-  return Boolean(
-    document.querySelector(
-      ".settings-drawer, .import-modal, dialog[open], [role='dialog'][aria-modal='true']:not(.reader-drawer)"
-    )
-  );
+  const selectors = [
+    ".settings-drawer",
+    "dialog[open]",
+    "[role='dialog'][aria-modal='true']:not(.reader-drawer)",
+    ".app-context-menu.is-open",
+    ".app-context-menu:popover-open",
+  ];
+  if (options?.includeReaderDrawer) {
+    selectors.push(".reader-drawer");
+  }
+  return Boolean(document.querySelector(selectors.join(", ")));
 }

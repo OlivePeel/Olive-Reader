@@ -121,10 +121,42 @@ pub fn extract_metadata_for_path(
     match format.to_ascii_lowercase().as_str() {
         "epub" => extract_epub_metadata(abs_path),
         "cbz" => extract_cbz_metadata(abs_path),
+        "cb7" => extract_archive_doc_metadata(abs_path, true),
+        "cbr" => extract_archive_doc_metadata(abs_path, false),
         "txt" => extract_text_metadata(abs_path, false),
         "md" | "markdown" => extract_text_metadata(abs_path, true),
         _ => Ok(ExtractedMetadata::default()),
     }
+}
+
+fn extract_archive_doc_metadata(
+    path: &Path,
+    is_cb7: bool,
+) -> Result<ExtractedMetadata, MetadataError> {
+    use crate::formats::archive::ArchiveDocument;
+    use crate::formats::DocumentProvider;
+
+    let doc = if is_cb7 {
+        ArchiveDocument::open_cb7(path)
+    } else {
+        ArchiveDocument::open_cbr(path)
+    }
+    .map_err(|e| MetadataError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+
+    let mut meta = ExtractedMetadata::default();
+    if let Ok(doc_meta) = doc.metadata() {
+        meta.title = Some(doc_meta.title).filter(|t| !t.trim().is_empty());
+        meta.author = doc_meta.author;
+        meta.series = doc_meta.series;
+        meta.volume_number = doc_meta.volume_number;
+        meta.description = doc_meta.description;
+    }
+    if let Ok(Some(cover)) = doc.read_cover() {
+        if (cover.bytes.len() as u64) <= MAX_COVER_BYTES {
+            meta.cover_bytes = Some(cover.bytes);
+        }
+    }
+    Ok(meta)
 }
 
 /// Extract OPF metadata and cover image from an EPUB 2/3 archive without unpacking to disk.
@@ -556,13 +588,26 @@ pub fn enrich_book_metadata_and_cover(
         .map(|file_name| paths.covers_dir.join(file_name).is_file())
         .unwrap_or(false);
 
+    let had_stale_cover_path = current_cover_cache_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+        && !has_valid_cached_cover;
+
     let mut next_cover_cache_path = current_cover_cache_path;
     if !has_valid_cached_cover {
         if let Some(ref raw_cover) = extracted.cover_bytes {
             if let Ok(cache_file) = save_cover_thumbnail(paths, book_id, raw_cover) {
                 next_cover_cache_path = Some(cache_file);
                 changed = true;
+            } else if had_stale_cover_path {
+                next_cover_cache_path = None;
+                changed = true;
             }
+        } else if had_stale_cover_path {
+            next_cover_cache_path = None;
+            changed = true;
         }
     }
 
@@ -589,15 +634,6 @@ pub fn enrich_book_metadata_and_cover(
                 book_id
             ],
         )?;
-
-        if let (Some(sid), Some(ref cover_file)) = (next_series_id, &next_cover_cache_path) {
-            let _ = conn.execute(
-                "UPDATE series
-                 SET cover_path = ?1
-                 WHERE id = ?2 AND (cover_path IS NULL OR cover_path = '')",
-                params![cover_file, sid],
-            );
-        }
 
         sync_book_fts(conn, book_id)?;
     }

@@ -79,6 +79,7 @@ export function NewBooksProgressModal({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
   const [drafts, setDrafts] = useState<Record<number, BookProgressDraft>>({});
+  const [percentDrafts, setPercentDrafts] = useState<Record<number, string>>({});
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [failedThumbIds, setFailedThumbIds] = useState<Record<number, boolean>>({});
   const [saving, setSaving] = useState(false);
@@ -150,6 +151,7 @@ export function NewBooksProgressModal({
     });
     nextExpanded.__standalone__ = true;
     setExpandedGroups(nextExpanded);
+    setPercentDrafts({});
   }, [books, seriesGroups]);
 
   // Manage native <dialog> modal lifecycle cleanly.
@@ -209,7 +211,7 @@ export function NewBooksProgressModal({
       groupBooks.forEach((b, idx) => {
         if (throughIndex >= 0 && idx <= throughIndex) {
           next[b.id] = { status: "completed", percent: 100 };
-        } else {
+        } else if (next[b.id]?.status === "completed") {
           next[b.id] = { status: "unread", percent: 50 };
         }
       });
@@ -225,7 +227,7 @@ export function NewBooksProgressModal({
         if (i === lastCompleted + 1) {
           lastCompleted = i;
         } else {
-          return "";
+          return "__custom__";
         }
       }
     }
@@ -383,7 +385,11 @@ export function NewBooksProgressModal({
               aria-label={`Reading progress percentage for ${book.title}`}
               value={draft.percent}
               disabled={saving}
-              onChange={(e) => setBookPercent(book.id, Number(e.target.value))}
+              onChange={(e) => {
+                const n = Number(e.target.value);
+                setBookPercent(book.id, n);
+                setPercentDrafts((prev) => ({ ...prev, [book.id]: String(clampReadingPercent(n)) }));
+              }}
             />
             <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
               <input
@@ -392,9 +398,30 @@ export function NewBooksProgressModal({
                 min={1}
                 max={99}
                 aria-label={`Percentage number for ${book.title}`}
-                value={draft.percent}
+                value={percentDrafts[book.id] ?? String(draft.percent)}
                 disabled={saving}
-                onChange={(e) => setBookPercent(book.id, Number(e.target.value))}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setPercentDrafts((prev) => ({ ...prev, [book.id]: raw }));
+                  if (raw !== "") {
+                    const parsed = Number(raw);
+                    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 99) {
+                      setBookPercent(book.id, parsed);
+                    }
+                  }
+                }}
+                onBlur={() => {
+                  const raw = percentDrafts[book.id];
+                  if (raw === undefined) return;
+                  const parsed = Number(raw);
+                  const clamped = raw.trim() === "" ? draft.percent : clampReadingPercent(parsed);
+                  setBookPercent(book.id, clamped);
+                  setPercentDrafts((prev) => {
+                    const next = { ...prev };
+                    delete next[book.id];
+                    return next;
+                  });
+                }}
               />
               <span className="desk-meta">%</span>
             </div>
@@ -563,6 +590,7 @@ export function NewBooksProgressModal({
                     disabled={saving}
                     onChange={(e) => {
                       const val = e.target.value;
+                      if (val === "__custom__") return;
                       if (val === "") {
                         markSeriesThrough(group.books, -1);
                       } else {
@@ -571,6 +599,11 @@ export function NewBooksProgressModal({
                     }}
                   >
                     <option value="">None (all unread)</option>
+                    {throughValue === "__custom__" && (
+                      <option value="__custom__" disabled>
+                        Custom selection
+                      </option>
+                    )}
                     {group.books.map((vol, idx) => (
                       <option key={vol.id} value={String(idx)}>
                         {formatVolumeBadge(vol.volumeNumber, idx)} — {vol.title}

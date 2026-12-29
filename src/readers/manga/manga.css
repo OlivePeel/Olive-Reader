@@ -26,11 +26,12 @@
   flex-wrap: wrap;
   gap: 8px;
   min-height: 44px;
-  padding: 5px 14px;
+  padding: 5px 14px 5px calc(14px + var(--reader-rail-offset, 48px));
   background-color: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
   border-radius: 0;
+  transition: padding-left 160ms ease;
 }
 
 .manga-toolbar-group {
@@ -151,9 +152,10 @@
 
 .manga-viewport.is-paged {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 12px 16px;
+  align-items: safe center;
+  justify-content: safe center;
+  padding: 12px 16px 12px calc(16px + var(--reader-rail-offset, 48px));
+  transition: padding-left 160ms ease;
 }
 
 .manga-viewport.is-paged.is-fit-width,
@@ -165,17 +167,18 @@
 .manga-viewport.is-webtoon {
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: safe center;
   justify-content: flex-start;
-  padding: 0 16px 32px;
+  padding: 0 16px 32px calc(16px + var(--reader-rail-offset, 48px));
+  transition: padding-left 160ms ease;
 }
 
 /* Paged Canvas (Single & Double-Page Spread) */
 .manga-paged-canvas {
   position: relative;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  align-items: safe center;
+  justify-content: safe center;
   min-width: 100%;
   min-height: 100%;
 }
@@ -198,7 +201,12 @@
   border-radius: 0;
 }
 
-.manga-viewport.is-fit-height .manga-spread-frame,
+.manga-viewport.is-fit-height .manga-spread-frame {
+  max-height: 100%;
+  max-width: none;
+  margin: auto;
+}
+
 .manga-viewport.is-fit-screen .manga-spread-frame {
   max-height: 100%;
   max-width: 100%;
@@ -207,6 +215,12 @@
 .manga-viewport.is-fit-width .manga-spread-frame {
   width: 100%;
   max-width: 1360px;
+  margin: 0 auto;
+}
+
+.manga-viewport.is-custom .manga-spread-frame {
+  flex-shrink: 0;
+  margin: auto;
 }
 
 .manga-page-slot {
@@ -221,6 +235,11 @@
 
 .manga-spread-frame.is-paired .manga-page-slot {
   max-width: 50%;
+}
+
+.manga-viewport.is-fit-height .manga-spread-frame.is-paired .manga-page-slot {
+  flex: 0 0 auto;
+  max-width: none;
 }
 
 .manga-viewport.is-custom .manga-spread-frame.is-paired .manga-page-slot,
@@ -248,7 +267,7 @@
 .manga-viewport.is-fit-height .manga-page-img {
   height: calc(100cqh - 28px);
   width: auto;
-  max-width: 100%;
+  max-width: none;
 }
 
 .manga-viewport.is-fit-screen .manga-page-img {
@@ -291,11 +310,11 @@
   color: var(--ink-primary);
   opacity: 0.22;
   border-radius: 0;
-  transition: opacity 140ms ease, background-color 120ms ease, border-color 120ms ease;
+  transition: opacity 140ms ease, background-color 120ms ease, border-color 120ms ease, left 160ms ease;
 }
 
 .manga-edge-nav.is-left {
-  left: 12px;
+  left: calc(18px + var(--reader-rail-offset, 48px));
 }
 
 .manga-edge-nav.is-right {
@@ -338,8 +357,10 @@
 }
 
 .manga-viewport.is-webtoon.is-custom .manga-webtoon-column {
+  flex-shrink: 0;
   max-width: none;
   width: auto;
+  margin: 0 auto;
 }
 
 .manga-webtoon-item {
@@ -455,11 +476,12 @@
   justify-content: space-between;
   gap: 14px;
   height: 44px;
-  padding: 0 14px;
+  padding: 0 14px 0 calc(14px + var(--reader-rail-offset, 48px));
   background-color: var(--bg-surface);
   border-top: 1px solid var(--border-subtle);
   flex-shrink: 0;
   border-radius: 0;
+  transition: padding-left 160ms ease;
 }
 
 .manga-scrubber-meta {

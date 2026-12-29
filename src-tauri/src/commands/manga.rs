@@ -1,7 +1,7 @@
 use crate::commands::AppState;
 use crate::formats::archive::ArchiveDocument;
 use crate::formats::{DocumentProvider, FormatKind, ResourcePayload, TocEntry};
-use crate::protocol::cache::{shared_resource_cache, stream_book_resource};
+use crate::protocol::cache::shared_resource_cache;
 use base64::Engine as _;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -238,30 +238,12 @@ fn load_book_record(conn: &Connection, book_id: i64) -> Result<BookRecordRow, St
 fn find_next_volume_in_series(
     conn: &Connection,
     book_id: i64,
-    series_id: Option<i64>,
+    _series_id: Option<i64>,
 ) -> Option<(i64, String)> {
-    let sid = series_id?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, title
-             FROM books
-             WHERE series_id = ?1 AND missing = 0
-             ORDER BY
-                CASE WHEN volume_number IS NULL THEN 1 ELSE 0 END ASC,
-                volume_number ASC,
-                LOWER(title) ASC,
-                id ASC",
-        )
-        .ok()?;
-
-    let rows: Vec<(i64, String)> = stmt
-        .query_map(params![sid], |r| Ok((r.get(0)?, r.get(1)?)))
-        .ok()?
-        .filter_map(Result::ok)
-        .collect();
-
-    let pos = rows.iter().position(|(id, _)| *id == book_id)?;
-    rows.get(pos + 1).cloned()
+    crate::commands::library_manage::get_next_in_series_inner(conn, book_id)
+        .ok()
+        .flatten()
+        .map(|item| (item.id, item.title))
 }
 
 fn format_kind_for_manga(format: &str, is_folder: bool) -> Result<FormatKind, String> {
@@ -375,20 +357,30 @@ pub fn read_manga_page(
     book_id: i64,
     entry_path: String,
 ) -> Result<MangaPagePayloadDto, String> {
-    let payload = {
+    let clean_entry =
+        crate::protocol::cache::decode_and_sanitize_entry_path(&entry_path)
+            .map_err(|e| e.to_string())?;
+    let cache = shared_resource_cache();
+    if let Some(cached) = cache.get(book_id, &clean_entry) {
+        return Ok(encode_payload_to_dto(book_id, &entry_path, &cached));
+    }
+
+    let target = {
         let guard = state
             .db
             .lock()
             .map_err(|_| "database lock poisoned".to_string())?;
-        stream_book_resource(
-            &state.paths,
-            &guard,
-            shared_resource_cache(),
-            book_id,
-            &entry_path,
-        )
-        .map_err(|e| e.to_string())?
+        crate::protocol::cache::resolve_book_stream_target(&state.paths, &guard, book_id)
+            .map_err(|e| e.to_string())?
     };
+
+    let payload = crate::protocol::cache::stream_book_resource_resolved(
+        cache,
+        book_id,
+        &target,
+        &clean_entry,
+    )
+    .map_err(|e| e.to_string())?;
 
     Ok(encode_payload_to_dto(book_id, &entry_path, &payload))
 }

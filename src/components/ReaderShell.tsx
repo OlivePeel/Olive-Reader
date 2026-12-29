@@ -12,40 +12,35 @@ import {
   Home,
   Info,
   List,
-  PanelLeft,
   Pencil,
   Plus,
   RefreshCw,
-  Save,
   Search,
   SkipForward,
   SlidersHorizontal,
   Trash2,
   X,
 } from "lucide-react";
-import { loadCustomFonts, type CustomFontEntry } from "../lib/customFonts";
+import { loadCustomFonts, formatCssFontFamily, type CustomFontEntry } from "../lib/customFonts";
 import {
   createBookmark,
-  createHighlight,
   deleteBookmark,
-  deleteHighlight,
   exportAnnotations,
   formatFileSize,
   getNextInSeries,
   getShortcutBinding,
   isModalOverlayOpen,
   listBookmarks,
-  listHighlights,
   matchesAnyMouseShortcut,
   matchesAnyShortcut,
   matchesMouseShortcut,
   matchesShortcut,
   recordReadingSession,
   saveReadingProgress,
-  updateHighlight,
 } from "../lib/ipc";
 import {
   MangaReader,
+  type MangaJumpRequest,
   type MangaPageMeta,
   type MangaProgressUpdate,
 } from "../readers/manga/MangaReader";
@@ -55,7 +50,6 @@ import {
   type BookSearchHit,
   type ReflowableChapterSummary,
   type ReflowableProgressEvent,
-  type ReflowableTextSelection,
   type ReflowableTocItem,
 } from "../readers/reflowable/ReflowableReader";
 import {
@@ -65,14 +59,12 @@ import {
   type BookListItem,
   type BookmarkDto,
   type ExportAnnotationsResult,
-  type HighlightDto,
   type MangaDirection,
   type MangaLayoutMode,
   type PortableFolderTarget,
   type ReaderDrawerId,
   type ThemeId,
 } from "../types/olive";
-import { DictionaryPopup, type HighlightColor } from "./DictionaryPopup";
 
 interface ReaderShellProps {
   book: BookListItem | null;
@@ -129,8 +121,8 @@ const WELCOME_CHAPTERS: SampleChapter[] = [
     leftHeading: "Chapter I — The Quiet Desk",
     leftParagraphs: [
       "A good reader disappears behind the printed page. No browser tabs accumulate along the top edge, no pop-up alerts pull your eye from the sentence in front of you, and no stray folders scatter across the operating system.",
-      "Everything belonging to Olive Reader resides in one folder: your categorized library on one side, and your database, settings, cached covers, fonts, dictionaries, and daily logs cleanly tucked inside data.",
-      "Use the slim vertical button rail on the left to pop out the Table of Contents, In-Book Search, Bookmarks & Highlights, Appearance settings, or Book Information. Each menu slides over the margin as an overlay, keeping the text beneath completely still.",
+      "Everything belonging to Olive Reader resides in one folder: your categorized library on one side, and your database, settings, cached covers, fonts, and daily logs cleanly tucked inside data.",
+      "Use the slim vertical button rail on the left to pop out the Table of Contents, In-Book Search, Bookmarks, Appearance settings, or Book Information. Each menu slides over the margin as an overlay, keeping the text beneath completely still.",
     ],
     rightHeading: "Reading With Warm Paper",
     rightParagraphs: [
@@ -147,13 +139,13 @@ const WELCOME_CHAPTERS: SampleChapter[] = [
     leftParagraphs: [
       "Reflowable books and fixed-layout manga share the same library, search index, and side-rail shell while using rendering pipelines tailored to their medium.",
       "CBZ, CB7, CBR, and loose image folders stream directly through the custom olive:// protocol backed by a bounded 96 MiB in-memory LRU cache, with smart wide splash-page detection, right-to-left manga defaults, cover-page offsets, and webtoon vertical scroll.",
-      "EPUB 2/3, TXT, and Markdown volumes render with open-book pagination, inline footnote popups, light-novel illustration framing, in-book full-text search, and offline-first dictionary lookup on text selection.",
+      "EPUB 2/3, TXT, and Markdown volumes render with open-book pagination, inline footnote popups, light-novel illustration framing, and in-book full-text search.",
     ],
     rightHeading: "Easy To Move",
     rightParagraphs: [
-      "Because paths inside your library folder are stored relative to the app folder, moving Olive Reader from drive E: to drive F: leaves every series, bookmark, and highlight intact.",
+      "Because paths inside your library folder are stored relative to the app folder, moving Olive Reader from drive E: to drive F: leaves every series and bookmark intact.",
       "Fast partial BLAKE3 hashes help recognize renamed or reorganized volumes automatically on the next library scan, preserving your reading progress wherever you file your collection.",
-      "Your bookmarks, colored highlights, and margin notes stay searchable locally and export cleanly to Markdown or JSON inside data/exports/.",
+      "Your bookmarks stay saved locally and export cleanly to Markdown or JSON inside data/exports/.",
     ],
   },
   {
@@ -169,8 +161,7 @@ const WELCOME_CHAPTERS: SampleChapter[] = [
     rightHeading: "Side-Rail Shortcuts",
     rightParagraphs: [
       "Press T to toggle the Table of Contents, A for Appearance & Layout, Ctrl+F for Search, Z for Zen auto-hide rail mode, and Escape to close the active overlay panel or return to the Front Menu.",
-      "Enable Zen mode from the bottom of the left rail when you want only the open book on screen. Move your pointer toward the left edge or press the corner tab whenever you need the controls again.",
-      "Select any word inside an EPUB, TXT, or Markdown book to open the offline dictionary popup and save highlighted passages with margin notes.",
+      "Enable Zen mode from the bottom of the left rail when you want only the open book on screen. Move your pointer toward the left edge or press Z whenever you need the controls again.",
     ],
   },
 ];
@@ -178,21 +169,10 @@ const WELCOME_CHAPTERS: SampleChapter[] = [
 const DRAWER_TITLES: Record<ReaderDrawerId, string> = {
   toc: "Table of Contents",
   search: "In-Book Search",
-  annotations: "Bookmarks & Highlights",
+  annotations: "Bookmarks",
   appearance: "Appearance & Layout",
   info: "Book Information",
 };
-
-const HIGHLIGHT_SWATCHES: ReadonlyArray<{
-  id: HighlightColor;
-  label: string;
-  hex: string;
-}> = [
-  { id: "olive", label: "Olive", hex: "#6c8052" },
-  { id: "ochre", label: "Ochre", hex: "#b58c38" },
-  { id: "terracotta", label: "Terracotta", hex: "#b55d47" },
-  { id: "slate", label: "Slate", hex: "#5b748a" },
-];
 
 export function ReaderShell({
   book,
@@ -214,6 +194,7 @@ export function ReaderShell({
   // Welcome preview chapter state
   const [chapterIndex, setChapterIndex] = useState(0);
   const [railRevealed, setRailRevealed] = useState(false);
+  const railRef = useRef<HTMLElement | null>(null);
 
   // Reflowable book state
   const [reflowToc, setReflowToc] = useState<ReflowableTocItem[]>([]);
@@ -222,11 +203,16 @@ export function ReaderShell({
   const [reflowTargetAnchor, setReflowTargetAnchor] = useState<string | null>(null);
   const [reflowTargetHref, setReflowTargetHref] = useState<string | null>(null);
   const [reflowHighlightQuery, setReflowHighlightQuery] = useState<string | null>(null);
-  const [textSelection, setTextSelection] = useState<ReflowableTextSelection | null>(null);
 
   // Manga reader state
   const [mangaMeta, setMangaMeta] = useState<MangaPageMeta | null>(null);
-  const [mangaJumpPage, setMangaJumpPage] = useState<number | null>(null);
+  const [mangaJumpRequest, setMangaJumpRequest] = useState<MangaJumpRequest | null>(null);
+  const mangaJumpSeqRef = useRef(0);
+  const [mangaDirectionRequest, setMangaDirectionRequest] = useState<{
+    direction: MangaDirection;
+    seq: number;
+  } | null>(null);
+  const mangaDirectionSeqRef = useRef(0);
   const [mangaPageInput, setMangaPageInput] = useState<string>("");
 
   // In-book search state
@@ -244,13 +230,9 @@ export function ReaderShell({
     book?.progressPercent ?? 0
   );
 
-  // Annotations state (bookmarks, highlights, exports)
+  // Annotations state (bookmarks, exports)
   const [bookmarks, setBookmarks] = useState<BookmarkDto[]>([]);
-  const [highlights, setHighlights] = useState<HighlightDto[]>([]);
   const [bookmarkLabelInput, setBookmarkLabelInput] = useState("");
-  const [editingHighlightId, setEditingHighlightId] = useState<number | null>(null);
-  const [editHighlightColor, setEditHighlightColor] = useState<HighlightColor>("olive");
-  const [editHighlightNote, setEditHighlightNote] = useState("");
   const [exportResult, setExportResult] = useState<ExportAnnotationsResult | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
@@ -296,6 +278,7 @@ export function ReaderShell({
 
       if (closingBookId !== null) {
         const pagesRead = Math.max(0, visitedAnchorsRef.current.size - 1);
+        visitedAnchorsRef.current.clear();
         if (pagesRead > 0) {
           const now = new Date().toISOString();
           void recordReadingSession(closingBookId, now, now, 0, pagesRead).catch(
@@ -319,9 +302,9 @@ export function ReaderShell({
     setReflowTargetAnchor(null);
     setReflowTargetHref(null);
     setReflowHighlightQuery(null);
-    setTextSelection(null);
     setMangaMeta(null);
-    setMangaJumpPage(null);
+    setMangaJumpRequest(null);
+    setMangaDirectionRequest(null);
     setMangaPageInput("");
     setInBookQuery("");
     setReflowSearchHits([]);
@@ -330,9 +313,7 @@ export function ReaderShell({
     setCurrentLocationLabel("");
     setCurrentProgressPct(bookProgressSnapshotRef.current);
     setBookmarks([]);
-    setHighlights([]);
     setBookmarkLabelInput("");
-    setEditingHighlightId(null);
     setExportResult(null);
     setExportError(null);
 
@@ -341,14 +322,12 @@ export function ReaderShell({
     let cancelled = false;
     (async () => {
       try {
-        const [loadedBookmarks, loadedHighlights, nextInSeries] = await Promise.all([
+        const [loadedBookmarks, nextInSeries] = await Promise.all([
           listBookmarks(bookId),
-          listHighlights(bookId),
           getNextInSeries(bookId),
         ]);
         if (cancelled) return;
         setBookmarks(loadedBookmarks);
-        setHighlights(loadedHighlights);
         setNextSeriesBook(nextInSeries);
       } catch (err) {
         console.error("Failed to load reader annotations/series:", err);
@@ -361,6 +340,19 @@ export function ReaderShell({
     };
     // Depend ONLY on book?.id so background progress updates never reset ToC/chapters.
   }, [book?.id, flushProgressAndSession]);
+
+  // Flush pending progress immediately when the window/app closes.
+  useEffect(() => {
+    const handleUnload = () => {
+      flushProgressAndSession(activeBookIdRef.current);
+    };
+    window.addEventListener("beforeunload", handleUnload);
+    window.addEventListener("pagehide", handleUnload);
+    return () => {
+      window.removeEventListener("beforeunload", handleUnload);
+      window.removeEventListener("pagehide", handleUnload);
+    };
+  }, [flushProgressAndSession]);
 
   const scheduleProgressSave = useCallback(
     (
@@ -400,7 +392,7 @@ export function ReaderShell({
           latest.readingStatus,
           latest.progressPercent
         );
-      }, 650);
+      }, 250);
     },
     [onProgressPersisted]
   );
@@ -433,13 +425,6 @@ export function ReaderShell({
       setReflowToc(toc);
       setReflowChapters(chapters);
       setReflowTocReady(true);
-    },
-    []
-  );
-
-  const handleReflowTextSelect = useCallback(
-    (selection: ReflowableTextSelection | null) => {
-      setTextSelection(selection);
     },
     []
   );
@@ -483,6 +468,7 @@ export function ReaderShell({
     if (q.length < 2) {
       setReflowSearchHits([]);
       setIsSearchingBook(false);
+      setReflowHighlightQuery(null);
       return;
     }
 
@@ -533,6 +519,19 @@ export function ReaderShell({
     return results;
   }, [engine, inBookQuery]);
 
+  // Reset Zen rail hover reveal once any drawer closes so the rail doesn't stick open.
+  useEffect(() => {
+    if (settings.zenRailAutoHide && !activeDrawer) {
+      setRailRevealed(false);
+      if (
+        document.activeElement instanceof HTMLElement &&
+        railRef.current?.contains(document.activeElement)
+      ) {
+        document.activeElement.blur();
+      }
+    }
+  }, [activeDrawer, settings.zenRailAutoHide]);
+
   // Reader keyboard & mouse shortcuts respecting user-configured `settings.shortcuts`
   useEffect(() => {
     const shortcuts = settings.shortcuts;
@@ -556,29 +555,31 @@ export function ReaderShell({
       const target = event.target as HTMLElement | null;
       const isTyping =
         target &&
-        (target.tagName === "INPUT" ||
+        ((target.tagName === "INPUT" &&
+          (target as HTMLInputElement).type !== "range") ||
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
           target.isContentEditable);
+      const hasModifier = event.ctrlKey || event.metaKey || event.altKey;
 
       if (matchesShortcut(event, backBinding)) {
-        if (textSelection) {
-          setTextSelection(null);
+        if (event.key === "Escape" || hasModifier || !isTyping) {
+          if (activeDrawer) {
+            onSetActiveDrawer(null);
+          } else if (!isTyping) {
+            flushProgressAndSession(book?.id ?? null);
+            onBackToMenu();
+          }
           return;
         }
-        if (activeDrawer) {
-          onSetActiveDrawer(null);
-        } else if (!isTyping) {
-          flushProgressAndSession(book?.id ?? null);
-          onBackToMenu();
-        }
-        return;
       }
 
       if (matchesShortcut(event, searchBinding)) {
-        event.preventDefault();
-        onSetActiveDrawer("search");
-        return;
+        if (hasModifier || !isTyping) {
+          event.preventDefault();
+          onSetActiveDrawer("search");
+          return;
+        }
       }
 
       if (isTyping) return;
@@ -608,9 +609,8 @@ export function ReaderShell({
 
       if (matchesMouseShortcut(event, backBinding)) {
         event.preventDefault();
-        if (textSelection) {
-          setTextSelection(null);
-        } else if (activeDrawer) {
+        event.stopImmediatePropagation();
+        if (activeDrawer) {
           onSetActiveDrawer(null);
         } else {
           flushProgressAndSession(book?.id ?? null);
@@ -621,26 +621,32 @@ export function ReaderShell({
 
       if (matchesMouseShortcut(event, searchBinding)) {
         event.preventDefault();
+        event.stopImmediatePropagation();
         onSetActiveDrawer("search");
         return;
       }
 
       if (matchesMouseShortcut(event, tocBinding)) {
         event.preventDefault();
+        event.stopImmediatePropagation();
         onSetActiveDrawer(activeDrawer === "toc" ? null : "toc");
       } else if (matchesMouseShortcut(event, appearanceBinding)) {
         event.preventDefault();
+        event.stopImmediatePropagation();
         onSetActiveDrawer(activeDrawer === "appearance" ? null : "appearance");
       } else if (matchesMouseShortcut(event, zenRailBinding)) {
         event.preventDefault();
+        event.stopImmediatePropagation();
         onUpdateSettings({ zenRailAutoHide: !settings.zenRailAutoHide });
         setRailRevealed(false);
       } else if (engine === "welcome") {
         if (matchesAnyMouseShortcut(event, nextBindings)) {
           event.preventDefault();
+          event.stopImmediatePropagation();
           setChapterIndex((prev) => Math.min(WELCOME_CHAPTERS.length - 1, prev + 1));
         } else if (matchesAnyMouseShortcut(event, prevBindings)) {
           event.preventDefault();
+          event.stopImmediatePropagation();
           setChapterIndex((prev) => Math.max(0, prev - 1));
         }
       }
@@ -662,10 +668,9 @@ export function ReaderShell({
     onUpdateSettings,
     settings.shortcuts,
     settings.zenRailAutoHide,
-    textSelection,
   ]);
 
-  // Jump helper for bookmarks & highlights across Reflowable and Manga readers
+  // Jump helper for bookmarks across Reflowable and Manga readers
   const jumpToAnchor = useCallback(
     (anchor: string) => {
       if (engine === "reflowable") {
@@ -679,10 +684,11 @@ export function ReaderShell({
         const match = anchor.match(/page:(\d+)/i);
         const parsed = match ? Number(match[1]) : Number(anchor);
         if (Number.isFinite(parsed)) {
-          setMangaJumpPage(null);
-          window.setTimeout(() => {
-            setMangaJumpPage(Math.max(0, Math.floor(parsed)));
-          }, 0);
+          mangaJumpSeqRef.current += 1;
+          setMangaJumpRequest({
+            page: Math.max(0, Math.floor(parsed)),
+            seq: mangaJumpSeqRef.current,
+          });
           onSetActiveDrawer(null);
         }
       }
@@ -692,7 +698,7 @@ export function ReaderShell({
 
   // Annotation mutations
   const handleAddBookmark = async () => {
-    if (!book) return;
+    if (!book || engine === "pdf" || engine === "unsupported") return;
     const effectiveAnchor =
       currentAnchor || (engine === "manga" ? "page:0" : "ch:0:off:0");
     const label =
@@ -719,64 +725,6 @@ export function ReaderShell({
       setBookmarks((prev) => prev.filter((b) => b.id !== bookmarkId));
     } catch (err) {
       console.error("Failed to delete bookmark:", err);
-    }
-  };
-
-  const handleQuickHighlight = async (color: HighlightColor) => {
-    if (!book || !textSelection) return;
-    const quote = (textSelection.quote || textSelection.word).trim();
-    if (!quote) return;
-    try {
-      const created = await createHighlight(
-        book.id,
-        color,
-        quote,
-        null,
-        textSelection.anchor
-      );
-      setHighlights((prev) => [created, ...prev]);
-      setTextSelection(null);
-      window.getSelection()?.removeAllRanges();
-    } catch (err) {
-      console.error("Failed to save highlight:", err);
-    }
-  };
-
-  const handleStartEditHighlight = (hl: HighlightDto) => {
-    setEditingHighlightId(hl.id);
-    const validColor: HighlightColor =
-      hl.color === "ochre" || hl.color === "terracotta" || hl.color === "slate"
-        ? hl.color
-        : "olive";
-    setEditHighlightColor(validColor);
-    setEditHighlightNote(hl.note ?? "");
-  };
-
-  const handleSaveHighlightEdit = async (highlightId: number) => {
-    try {
-      const updated = await updateHighlight(
-        highlightId,
-        editHighlightColor,
-        editHighlightNote.trim() || null
-      );
-      setHighlights((prev) =>
-        prev.map((item) => (item.id === highlightId ? updated : item))
-      );
-      setEditingHighlightId(null);
-    } catch (err) {
-      console.error("Failed to update highlight:", err);
-    }
-  };
-
-  const handleDeleteHighlight = async (highlightId: number) => {
-    try {
-      await deleteHighlight(highlightId);
-      setHighlights((prev) => prev.filter((h) => h.id !== highlightId));
-      if (editingHighlightId === highlightId) {
-        setEditingHighlightId(null);
-      }
-    } catch (err) {
-      console.error("Failed to delete highlight:", err);
     }
   };
 
@@ -818,10 +766,8 @@ export function ReaderShell({
   const proseStyle = {
     fontSize: `${settings.fontSize}px`,
     lineHeight: settings.lineHeight,
-    fontFamily: `"${settings.fontFamily}", var(--font-serif)`,
+    fontFamily: `${formatCssFontFamily(settings.fontFamily)}, var(--font-serif)`,
   };
-
-  const zenHidden = settings.zenRailAutoHide && !railRevealed && !activeDrawer;
 
   // Deduplicated font options: bundled Literata & Inter + discovered ./data/fonts/
   const fontOptions = useMemo(() => {
@@ -844,8 +790,15 @@ export function ReaderShell({
     return [...base, ...extras];
   }, [customFonts]);
 
+  const isRailVisible =
+    !settings.zenRailAutoHide || railRevealed || Boolean(activeDrawer);
+
   return (
-    <div className="reader-shell">
+    <div
+      className={`reader-shell ${
+        isRailVisible ? "is-rail-visible" : "is-rail-hidden"
+      }`}
+    >
       {settings.zenRailAutoHide && (
         <div
           className="reader-rail-hotspot"
@@ -854,19 +807,8 @@ export function ReaderShell({
         />
       )}
 
-      {zenHidden && (
-        <button
-          type="button"
-          className="zen-reveal-tab"
-          onClick={() => setRailRevealed(true)}
-          aria-label="Show reader controls"
-        >
-          <PanelLeft size={14} strokeWidth={1.75} aria-hidden="true" />
-          Menu
-        </button>
-      )}
-
       <nav
+        ref={railRef}
         className={`reader-rail ${settings.zenRailAutoHide ? "is-zen-hidden" : ""} ${
           railRevealed || activeDrawer ? "is-revealed" : ""
         }`}
@@ -874,6 +816,12 @@ export function ReaderShell({
         onMouseLeave={() => {
           if (settings.zenRailAutoHide && !activeDrawer) {
             setRailRevealed(false);
+            if (
+              document.activeElement instanceof HTMLElement &&
+              railRef.current?.contains(document.activeElement)
+            ) {
+              document.activeElement.blur();
+            }
           }
         }}
       >
@@ -917,8 +865,8 @@ export function ReaderShell({
             type="button"
             className={`rail-tool-btn ${activeDrawer === "annotations" ? "is-active" : ""}`}
             onClick={() => toggleDrawer("annotations")}
-            title="Bookmarks & Highlights"
-            aria-label="Bookmarks & Highlights"
+            title="Bookmarks"
+            aria-label="Bookmarks"
             aria-expanded={activeDrawer === "annotations"}
           >
             <Bookmark size={18} strokeWidth={1.75} aria-hidden="true" />
@@ -951,9 +899,13 @@ export function ReaderShell({
           <button
             type="button"
             className={`rail-tool-btn ${settings.zenRailAutoHide ? "is-active" : ""}`}
-            onClick={() => {
-              onUpdateSettings({ zenRailAutoHide: !settings.zenRailAutoHide });
+            onClick={(e) => {
+              const nextHidden = !settings.zenRailAutoHide;
+              onUpdateSettings({ zenRailAutoHide: nextHidden });
               setRailRevealed(false);
+              if (nextHidden) {
+                e.currentTarget.blur();
+              }
             }}
             title={
               settings.zenRailAutoHide
@@ -1102,23 +1054,23 @@ export function ReaderShell({
                       )}
 
                       {mangaMeta && mangaMeta.toc.length > 0 ? (
-                        mangaMeta.toc.map((entry, idx) => (
-                          <button
-                            key={`${entry.id}-${idx}`}
-                            type="button"
-                            className="drawer-list-btn"
-                            onClick={() => {
-                              const m = entry.href.match(/(\d+)/);
-                              const pageIdx = m ? Math.max(0, Number(m[1])) : idx;
-                              jumpToAnchor(`page:${pageIdx}`);
-                            }}
-                          >
-                            <span style={{ fontFamily: "var(--font-serif)", fontWeight: 600 }}>
-                              {entry.label}
-                            </span>
-                            <span className="desk-meta">{entry.href}</span>
-                          </button>
-                        ))
+                        mangaMeta.toc.map((entry, idx) => {
+                          const m = entry.href.match(/(\d+)/);
+                          const pageIdx = m ? Math.max(0, Number(m[1])) : idx;
+                          return (
+                            <button
+                              key={`${entry.id}-${idx}`}
+                              type="button"
+                              className="drawer-list-btn"
+                              onClick={() => jumpToAnchor(`page:${pageIdx}`)}
+                            >
+                              <span style={{ fontFamily: "var(--font-serif)", fontWeight: 600 }}>
+                                {entry.label}
+                              </span>
+                              <span className="desk-meta">Page {pageIdx + 1}</span>
+                            </button>
+                          );
+                        })
                       ) : (
                         <p className="desk-meta">
                           Use the page jumper above or the bottom scrubber bar to
@@ -1189,6 +1141,17 @@ export function ReaderShell({
                           value={inBookQuery}
                           onChange={(e) => setInBookQuery(e.target.value)}
                         />
+                        {reflowHighlightQuery && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{ marginTop: 6, height: 26, fontSize: 11 }}
+                            onClick={() => setReflowHighlightQuery(null)}
+                          >
+                            <X size={12} strokeWidth={1.75} aria-hidden="true" />
+                            Clear highlights
+                          </button>
+                        )}
                       </div>
                       {inBookQuery.trim().length < 2 ? (
                         <p className="desk-meta">
@@ -1320,14 +1283,18 @@ export function ReaderShell({
                 </div>
               )}
 
-              {/* ANNOTATIONS (BOOKMARKS, HIGHLIGHTS & EXPORT) */}
+              {/* BOOKMARKS & EXPORT */}
               {activeDrawer === "annotations" && (
                 <div>
                   {!book ? (
                     <div className="rail-muted-note" style={{ margin: 0 }}>
-                      Open any volume from your library to record persistent
-                      bookmarks, colored highlights, margin notes, and export to
-                      Markdown or JSON.
+                      Open any volume from your library to save bookmarks and
+                      export them to Markdown or JSON.
+                    </div>
+                  ) : engine === "pdf" || engine === "unsupported" ? (
+                    <div className="rail-muted-note" style={{ margin: 0 }}>
+                      Bookmarks are available for EPUB, TXT, Markdown, Manga,
+                      and Comic volumes.
                     </div>
                   ) : (
                     <>
@@ -1371,145 +1338,38 @@ export function ReaderShell({
                             No bookmarks saved for this volume yet.
                           </p>
                         ) : (
-                          bookmarks.map((bm) => (
-                            <div key={bm.id} className="ann-item">
-                              <div className="ann-item-head">
-                                <button
-                                  type="button"
-                                  className="ann-jump-btn"
-                                  onClick={() => jumpToAnchor(bm.anchor)}
-                                >
-                                  {bm.label}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-icon btn-ghost"
-                                  style={{ width: 24, height: 24 }}
-                                  aria-label={`Delete bookmark ${bm.label}`}
-                                  onClick={() => void handleDeleteBookmark(bm.id)}
-                                >
-                                  <Trash2 size={12} strokeWidth={1.75} aria-hidden="true" />
-                                </button>
-                              </div>
-                              <div className="desk-meta">{bm.anchor}</div>
-                            </div>
-                          ))
-                        )}
-                      </section>
-
-                      {/* Highlights & Notes Section */}
-                      <section className="ann-section">
-                        <div className="control-label">
-                          <span>Highlights & Margin Notes</span>
-                          <span>{highlights.length}</span>
-                        </div>
-
-                        {highlights.length === 0 ? (
-                          <p className="desk-meta" style={{ margin: 0 }}>
-                            Select text in any EPUB, TXT, or Markdown book to
-                            look up words and save colored highlights.
-                          </p>
-                        ) : (
-                          highlights.map((hl) => {
-                            const isEditing = editingHighlightId === hl.id;
+                          bookmarks.map((bm) => {
+                            const pageMatch = /^page:(\d+)$/i.exec(bm.anchor);
+                            const chMatch = /^ch:(\d+)/i.exec(bm.anchor);
+                            const readableLocation = bm.excerpt
+                              ? bm.excerpt
+                              : pageMatch
+                                ? `Page ${Number(pageMatch[1]) + 1}`
+                                : chMatch
+                                  ? `Section ${Number(chMatch[1]) + 1}`
+                                  : "";
                             return (
-                              <div
-                                key={hl.id}
-                                className="ann-item"
-                                data-color={hl.color}
-                              >
+                              <div key={bm.id} className="ann-item">
                                 <div className="ann-item-head">
                                   <button
                                     type="button"
                                     className="ann-jump-btn"
-                                    style={{ fontSize: 11, fontWeight: 500 }}
-                                    onClick={() => jumpToAnchor(hl.anchor)}
+                                    onClick={() => jumpToAnchor(bm.anchor)}
                                   >
-                                    {hl.anchor}
+                                    {bm.label}
                                   </button>
-                                  <div style={{ display: "inline-flex", gap: 4 }}>
-                                    <button
-                                      type="button"
-                                      className="btn btn-icon btn-ghost"
-                                      style={{ width: 24, height: 24 }}
-                                      aria-label="Edit highlight note"
-                                      onClick={() =>
-                                        isEditing
-                                          ? setEditingHighlightId(null)
-                                          : handleStartEditHighlight(hl)
-                                      }
-                                    >
-                                      <Pencil size={12} strokeWidth={1.75} aria-hidden="true" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="btn btn-icon btn-ghost"
-                                      style={{ width: 24, height: 24 }}
-                                      aria-label="Delete highlight"
-                                      onClick={() => void handleDeleteHighlight(hl.id)}
-                                    >
-                                      <Trash2 size={12} strokeWidth={1.75} aria-hidden="true" />
-                                    </button>
-                                  </div>
-                                </div>
-
-                                <blockquote className="ann-quote">
-                                  "{hl.quote}"
-                                </blockquote>
-
-                                {isEditing ? (
-                                  <div
-                                    style={{
-                                      display: "flex",
-                                      flexDirection: "column",
-                                      gap: 8,
-                                    }}
+                                  <button
+                                    type="button"
+                                    className="btn btn-icon btn-ghost"
+                                    style={{ width: 24, height: 24 }}
+                                    aria-label={`Delete bookmark ${bm.label}`}
+                                    onClick={() => void handleDeleteBookmark(bm.id)}
                                   >
-                                    <div className="ann-swatch-row">
-                                      {HIGHLIGHT_SWATCHES.map((swatch) => (
-                                        <button
-                                          key={swatch.id}
-                                          type="button"
-                                          className={`ann-swatch ${
-                                            editHighlightColor === swatch.id
-                                              ? "is-active"
-                                              : ""
-                                          }`}
-                                          style={{ backgroundColor: swatch.hex }}
-                                          title={swatch.label}
-                                          aria-label={swatch.label}
-                                          onClick={() => setEditHighlightColor(swatch.id)}
-                                        />
-                                      ))}
-                                    </div>
-                                    <textarea
-                                      className="ann-textarea"
-                                      placeholder="Add a margin note..."
-                                      value={editHighlightNote}
-                                      onChange={(e) => setEditHighlightNote(e.target.value)}
-                                    />
-                                    <div style={{ display: "flex", gap: 6 }}>
-                                      <button
-                                        type="button"
-                                        className="btn btn-primary"
-                                        style={{ height: 28, fontSize: 12 }}
-                                        onClick={() => void handleSaveHighlightEdit(hl.id)}
-                                      >
-                                        <Save size={12} strokeWidth={1.75} aria-hidden="true" />
-                                        Save Note
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="btn"
-                                        style={{ height: 28, fontSize: 12 }}
-                                        onClick={() => setEditingHighlightId(null)}
-                                      >
-                                        Cancel
-                                      </button>
-                                    </div>
-                                  </div>
-                                ) : (
-                                  hl.note && <div className="ann-note">{hl.note}</div>
+                                    <Trash2 size={12} strokeWidth={1.75} aria-hidden="true" />
+                                  </button>
+                                </div>
+                                {readableLocation && (
+                                  <div className="desk-meta">{readableLocation}</div>
                                 )}
                               </div>
                             );
@@ -1519,7 +1379,7 @@ export function ReaderShell({
 
                       {/* Export Section */}
                       <section className="ann-section">
-                        <div className="control-label">Export Annotations</div>
+                        <div className="control-label">Export Bookmarks</div>
                         <div style={{ display: "flex", gap: 6 }}>
                           <button
                             type="button"
@@ -1712,7 +1572,9 @@ export function ReaderShell({
 
                   <div className="control-group">
                     <div className="control-label">
-                      <span>Manga Direction Default</span>
+                      <span>
+                        {engine === "manga" ? "Reading Direction" : "Manga Direction Default"}
+                      </span>
                     </div>
                     <div className="segmented" style={{ width: "100%" }}>
                       {(
@@ -1720,21 +1582,34 @@ export function ReaderShell({
                           ["rtl", "RTL (Manga)"],
                           ["ltr", "LTR (Comics)"],
                         ] as ReadonlyArray<[MangaDirection, string]>
-                      ).map(([dir, label]) => (
-                        <button
-                          key={dir}
-                          type="button"
-                          className={`btn ${
-                            settings.mangaDirection === dir
-                              ? "btn-active"
-                              : "btn-ghost"
-                          }`}
-                          style={{ flex: 1 }}
-                          onClick={() => onUpdateSettings({ mangaDirection: dir })}
-                        >
-                          {label}
-                        </button>
-                      ))}
+                      ).map(([dir, label]) => {
+                        const activeDir =
+                          engine === "manga" && mangaMeta
+                            ? mangaMeta.direction
+                            : settings.mangaDirection;
+                        return (
+                          <button
+                            key={dir}
+                            type="button"
+                            className={`btn ${
+                              activeDir === dir ? "btn-active" : "btn-ghost"
+                            }`}
+                            style={{ flex: 1 }}
+                            onClick={() => {
+                              onUpdateSettings({ mangaDirection: dir });
+                              if (engine === "manga") {
+                                mangaDirectionSeqRef.current += 1;
+                                setMangaDirectionRequest({
+                                  direction: dir,
+                                  seq: mangaDirectionSeqRef.current,
+                                });
+                              }
+                            }}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -1899,7 +1774,8 @@ export function ReaderShell({
           <MangaReader
             book={book}
             settings={settings}
-            jumpToPage={mangaJumpPage}
+            jumpRequest={mangaJumpRequest}
+            directionRequest={mangaDirectionRequest}
             onProgressChange={handleMangaProgress}
             onNextVolume={handleNextVolume}
             onPageMetaChange={handleMangaMetaChange}
@@ -1914,10 +1790,8 @@ export function ReaderShell({
             targetAnchor={reflowTargetAnchor}
             targetHref={reflowTargetHref}
             highlightQuery={reflowHighlightQuery}
-            onUpdateSettings={onUpdateSettings}
             onProgressChange={handleReflowProgress}
             onTocLoaded={handleReflowTocLoaded}
-            onTextSelect={handleReflowTextSelect}
           />
         </main>
       ) : engine === "pdf" && book ? (
@@ -2042,7 +1916,7 @@ export function ReaderShell({
                 {chapter.leftParagraphs.map((para, idx) => (
                   <p key={idx}>{para}</p>
                 ))}
-                {settings.bookLayout === "scroll" && (
+                {(settings.bookLayout === "scroll" || settings.bookLayout === "single") && (
                   <>
                     <h2 style={{ marginTop: "1.4em" }}>{chapter.rightHeading}</h2>
                     {chapter.rightParagraphs.map((para, idx) => (
@@ -2110,18 +1984,6 @@ export function ReaderShell({
             </div>
           </div>
         </main>
-      )}
-
-      {/* Offline-first Dictionary & Quick Highlight Popup on text selection */}
-      {textSelection && engine === "reflowable" && book && (
-        <DictionaryPopup
-          word={textSelection.word}
-          quote={textSelection.quote}
-          anchorRect={textSelection.rect}
-          onlineDictionaryEnabled={settings.onlineDictionaryEnabled}
-          onHighlight={(color) => void handleQuickHighlight(color)}
-          onClose={() => setTextSelection(null)}
-        />
       )}
     </div>
   );

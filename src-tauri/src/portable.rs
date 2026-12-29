@@ -39,7 +39,6 @@ pub struct PortablePaths {
     pub cache_dir: PathBuf,
     pub covers_dir: PathBuf,
     pub fonts_dir: PathBuf,
-    pub dictionaries_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub webview_dir: PathBuf,
 }
@@ -54,7 +53,6 @@ pub struct PortablePathsDto {
     pub settings_path: String,
     pub covers_dir: String,
     pub fonts_dir: String,
-    pub dictionaries_dir: String,
     pub logs_dir: String,
     pub webview_dir: String,
     pub is_dev_mode: bool,
@@ -68,7 +66,6 @@ impl PortablePaths {
         let cache_dir = data_dir.join("cache");
         let covers_dir = cache_dir.join("covers");
         let fonts_dir = data_dir.join("fonts");
-        let dictionaries_dir = data_dir.join("dictionaries");
         let logs_dir = data_dir.join("logs");
         let webview_dir = data_dir.join("webview");
         let db_path = data_dir.join("library.db");
@@ -83,7 +80,6 @@ impl PortablePaths {
             cache_dir,
             covers_dir,
             fonts_dir,
-            dictionaries_dir,
             logs_dir,
             webview_dir,
         }
@@ -132,7 +128,6 @@ impl PortablePaths {
             self.cache_dir.clone(),
             self.covers_dir.clone(),
             self.fonts_dir.clone(),
-            self.dictionaries_dir.clone(),
             self.logs_dir.clone(),
             self.webview_dir.clone(),
         ];
@@ -171,7 +166,6 @@ impl PortablePaths {
             settings_path: display_path(&self.settings_path),
             covers_dir: display_path(&self.covers_dir),
             fonts_dir: display_path(&self.fonts_dir),
-            dictionaries_dir: display_path(&self.dictionaries_dir),
             logs_dir: display_path(&self.logs_dir),
             webview_dir: display_path(&self.webview_dir),
             is_dev_mode: cfg!(debug_assertions),
@@ -306,7 +300,6 @@ mod tests {
         assert!(paths.data_dir.is_dir());
         assert!(paths.covers_dir.is_dir());
         assert!(paths.fonts_dir.is_dir());
-        assert!(paths.dictionaries_dir.is_dir());
         assert!(paths.logs_dir.is_dir());
         assert!(paths.webview_dir.is_dir());
 

@@ -360,19 +360,24 @@ pub fn delete_custom_category_inner(
         if source_id.is_none() {
             if let Ok(old_abs) = paths.resolve_library_path(&rel_path) {
                 if old_abs.exists() {
+                    crate::commands::book::evict_reflowable_cache(bid);
+                    crate::protocol::cache::shared_resource_cache().invalidate_book(bid);
                     let _ = std::fs::create_dir_all(&fallback_dir);
                     let item_name = old_abs
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("Moved Item");
-                    if let Ok(dest) = deduplicate_destination(&fallback_dir, item_name, is_folder) {
-                        let rename_ok = std::fs::rename(&old_abs, &dest).is_ok();
-                        if rename_ok {
-                            if let Ok(rel) = paths.to_relative_library_path(&dest) {
-                                new_rel = rel;
-                            }
-                        }
-                    }
+                    let dest = deduplicate_destination(&fallback_dir, item_name, is_folder)
+                        .map_err(|e| format!("failed to prepare move destination: {e}"))?;
+                    std::fs::rename(&old_abs, &dest).map_err(|e| {
+                        format!(
+                            "failed to move '{}' before deleting folder (close it if open): {e}",
+                            old_abs.display()
+                        )
+                    })?;
+                    new_rel = paths
+                        .to_relative_library_path(&dest)
+                        .map_err(|e| e.to_string())?;
                 }
             }
         }
@@ -859,13 +864,14 @@ pub fn update_book_metadata_inner(
 
     let clean_volume = volume_number.filter(|v| v.is_finite());
 
-    let (next_status, next_progress) = match reading_status.map(str::trim).filter(|s| !s.is_empty()) {
-        Some("unread") => ("unread".to_string(), 0.0),
-        Some("reading") => ("reading".to_string(), current_progress),
-        Some("completed") => ("completed".to_string(), 100.0),
-        Some(other) => return Err(format!("invalid reading status: {other}")),
-        None => (current_status, current_progress),
-    };
+    let (next_status, next_progress, clear_anchor, clear_last_read) =
+        match reading_status.map(str::trim).filter(|s| !s.is_empty()) {
+            Some("unread") => ("unread".to_string(), 0.0, true, true),
+            Some("reading") => ("reading".to_string(), current_progress, false, false),
+            Some("completed") => ("completed".to_string(), 100.0, true, false),
+            Some(other) => return Err(format!("invalid reading status: {other}")),
+            None => (current_status, current_progress, false, false),
+        };
 
     let now = Utc::now().to_rfc3339();
     conn.execute(
@@ -877,8 +883,10 @@ pub fn update_book_metadata_inner(
              category_id = ?5,
              reading_status = ?6,
              progress_percent = ?7,
-             updated_at = ?8
-         WHERE id = ?9",
+             progress_anchor = CASE WHEN ?8 = 1 THEN NULL ELSE progress_anchor END,
+             last_read_at = CASE WHEN ?9 = 1 THEN NULL ELSE last_read_at END,
+             updated_at = ?10
+         WHERE id = ?11",
         params![
             clean_title,
             clean_author,
@@ -887,6 +895,8 @@ pub fn update_book_metadata_inner(
             target_category_id,
             next_status,
             next_progress,
+            if clear_anchor { 1 } else { 0 },
+            if clear_last_read { 1 } else { 0 },
             now,
             book_id
         ],
@@ -984,15 +994,7 @@ pub fn update_book_cover_inner(
     )
     .map_err(|e| e.to_string())?;
 
-    if let Some(sid) = series_id {
-        let _ = conn.execute(
-            "UPDATE series
-             SET cover_path = ?1
-             WHERE id = ?2 AND (cover_path IS NULL OR cover_path = '')",
-            params![cache_file, sid],
-        );
-    }
-
+    let _ = series_id;
     Ok(cache_file)
 }
 
@@ -2594,6 +2596,28 @@ pub fn remove_library_source(
         .db
         .lock()
         .map_err(|_| "database lock poisoned".to_string())?;
+    let book_rows: Vec<(i64, Option<String>)> = {
+        let mut stmt = guard
+            .prepare("SELECT id, cover_cache_path FROM books WHERE source_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![source_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        rows
+    };
+
+    for (bid, cover_path) in book_rows {
+        crate::commands::book::evict_reflowable_cache(bid);
+        crate::protocol::cache::shared_resource_cache().invalidate_book(bid);
+        crate::library::importer::remove_cached_covers(
+            &state.paths,
+            bid,
+            cover_path.as_deref(),
+        );
+    }
+
     crate::db::remove_library_source(&guard, source_id).map_err(|e| e.to_string())?;
     crate::logging::info(&format!("Unlinked library folder id={source_id} (files untouched on disk)"));
     Ok(())
@@ -2612,6 +2636,29 @@ pub async fn toggle_library_source(
             .lock()
             .map_err(|_| "database lock poisoned".to_string())?;
         let updated = crate::db::toggle_library_source(&guard, source_id, enabled)?;
+        if !enabled {
+            let book_ids: Vec<i64> = {
+                let mut stmt = guard
+                    .prepare("SELECT id FROM books WHERE source_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![source_id], |r| r.get(0))
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                rows
+            };
+            guard
+                .execute(
+                    "UPDATE books SET missing = 1 WHERE source_id = ?1",
+                    params![source_id],
+                )
+                .map_err(|e| e.to_string())?;
+            for bid in book_ids {
+                crate::commands::book::evict_reflowable_cache(bid);
+                crate::protocol::cache::shared_resource_cache().invalidate_book(bid);
+            }
+        }
         let mut added_book_ids = Vec::new();
         if let Ok(summary) = crate::library::scanner::scan_library(&paths, &guard) {
             if enabled {

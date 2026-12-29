@@ -263,11 +263,21 @@ pub fn create_custom_category_folder(
     name: &str,
 ) -> Result<CategorySummary, ImportError> {
     let clean_name = validate_single_segment(name)?;
-    let dir = paths.library_dir.join(&clean_name);
-    let _ = paths.to_relative_library_path(&dir)?;
-    fs::create_dir_all(&dir)?;
-
-    let category_id = ensure_category(conn, &clean_name)?;
+    let existing_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM categories WHERE LOWER(folder_name) = LOWER(?1)",
+            params![clean_name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let category_id = if let Some(id) = existing_id {
+        id
+    } else {
+        let dir = paths.library_dir.join(&clean_name);
+        let _ = paths.to_relative_library_path(&dir)?;
+        fs::create_dir_all(&dir)?;
+        ensure_category(conn, &clean_name)?
+    };
     let summary = conn.query_row(
         "SELECT
             c.id,
@@ -325,6 +335,9 @@ pub fn delete_book_record(
     let is_folder = is_folder_int != 0;
 
     let mut deleted_from_disk = false;
+    crate::commands::book::evict_reflowable_cache(book_id);
+    crate::protocol::cache::shared_resource_cache().invalidate_book(book_id);
+
     if delete_from_disk {
         if source_id.is_some() {
             return Err(ImportError::Portable(PortableError::PathEscape(
@@ -366,7 +379,7 @@ pub fn delete_book_record(
     })
 }
 
-fn remove_cached_covers(
+pub(crate) fn remove_cached_covers(
     paths: &PortablePaths,
     book_id: i64,
     cover_cache_path: Option<&str>,

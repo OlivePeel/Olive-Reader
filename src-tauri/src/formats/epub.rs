@@ -59,7 +59,7 @@ impl EpubProvider {
         for i in 0..archive.len() {
             if let Ok(entry) = archive.by_index(i) {
                 let name = entry.name().to_string();
-                let lower = name.to_ascii_lowercase();
+                let lower = name.replace('\\', "/").to_ascii_lowercase();
                 entry_size_lower.insert(lower.clone(), entry.size().max(1));
                 entry_index_lower.insert(lower, name);
             }
@@ -217,12 +217,40 @@ impl EpubProvider {
             .unwrap_or_default()
     }
 
+    /// Read an already-normalized archive entry path without stripping `#`/`?`
+    /// (preserves percent-decoded filenames containing literal `#` or `?`).
+    fn read_entry_direct(&self, resolved_path: &str) -> Result<ResourcePayload, FormatError> {
+        let normalized = normalize_archive_path(resolved_path).ok_or_else(|| {
+            FormatError::ResourceNotFound(format!("invalid EPUB resource path: {resolved_path}"))
+        })?;
+
+        let mut guard = self.archive.lock().map_err(|_| {
+            FormatError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "EPUB archive lock poisoned",
+            ))
+        })?;
+
+        let bytes = read_zip_entry(&mut guard, &self.entry_index_lower, &normalized)?;
+        let mime_type = self
+            .manifest_by_href
+            .get(&normalized.to_ascii_lowercase())
+            .or_else(|| {
+                self.manifest_by_href
+                    .get(&percent_decode(&normalized).to_ascii_lowercase())
+            })
+            .map(|m| m.media_type.clone())
+            .unwrap_or_else(|| guess_mime_from_path(&normalized).to_string());
+
+        Ok(ResourcePayload { mime_type, bytes })
+    }
+
     /// Stream and decode the UTF-8 XHTML/HTML source of a chapter by spine index.
     pub fn read_chapter_html(&self, chapter_index: usize) -> Result<String, FormatError> {
         let item = self.spine.get(chapter_index).ok_or_else(|| {
             FormatError::ResourceNotFound(format!("spine chapter index {chapter_index} out of range"))
         })?;
-        let payload = self.read_resource(&item.href)?;
+        let payload = self.read_entry_direct(&item.href)?;
         Ok(String::from_utf8_lossy(&payload.bytes).into_owned())
     }
 
@@ -282,29 +310,7 @@ impl DocumentProvider for EpubProvider {
 
     fn read_resource(&self, entry_path: &str) -> Result<ResourcePayload, FormatError> {
         let path_only = strip_query(strip_fragment(entry_path));
-        let normalized = normalize_archive_path(path_only).ok_or_else(|| {
-            FormatError::ResourceNotFound(format!("invalid EPUB resource path: {entry_path}"))
-        })?;
-
-        let mut guard = self.archive.lock().map_err(|_| {
-            FormatError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "EPUB archive lock poisoned",
-            ))
-        })?;
-
-        let bytes = read_zip_entry(&mut guard, &self.entry_index_lower, &normalized)?;
-        let mime_type = self
-            .manifest_by_href
-            .get(&normalized.to_ascii_lowercase())
-            .or_else(|| {
-                self.manifest_by_href
-                    .get(&percent_decode(&normalized).to_ascii_lowercase())
-            })
-            .map(|m| m.media_type.clone())
-            .unwrap_or_else(|| guess_mime_from_path(&normalized).to_string());
-
-        Ok(ResourcePayload { mime_type, bytes })
+        self.read_entry_direct(path_only)
     }
 
     fn read_cover(&self) -> Result<Option<ResourcePayload>, FormatError> {
@@ -1495,5 +1501,38 @@ mod tests {
         assert_eq!(toc[0].label, "Eru\u{2019}s Theme & Music");
         assert_eq!(toc[0].href, "OEBPS/text/ch1.xhtml");
         assert_eq!(toc[1].label, "Valinor\u{2019}s Trees Part Two");
+    }
+
+    #[test]
+    fn read_chapter_html_preserves_percent_decoded_hash_filename() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let epub_path = tmp.path().join("hash_chapter.epub");
+        let file = File::create(&epub_path).expect("create epub");
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+
+        zip.start_file("mimetype", opts).unwrap();
+        zip.write_all(b"application/epub+zip").unwrap();
+
+        zip.start_file("META-INF/container.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+        )
+        .unwrap();
+
+        zip.start_file("OEBPS/content.opf", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Hash Test</dc:title></metadata><manifest><item id="c1" href="Chapter%20%231.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#,
+        )
+        .unwrap();
+
+        zip.start_file("OEBPS/Chapter #1.xhtml", opts).unwrap();
+        zip.write_all(b"<html><body><p>Hello #1</p></body></html>").unwrap();
+
+        zip.finish().unwrap();
+
+        let provider = EpubProvider::open(&epub_path).expect("open epub");
+        let html = provider.read_chapter_html(0).expect("read chapter 0");
+        assert!(html.contains("Hello #1"));
     }
 }

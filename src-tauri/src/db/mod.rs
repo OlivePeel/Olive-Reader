@@ -112,7 +112,7 @@ pub fn open_and_migrate(db_path: &Path) -> Result<Connection> {
 pub fn ensure_category(conn: &Connection, folder_name: &str) -> Result<i64> {
     if let Some(id) = conn
         .query_row(
-            "SELECT id FROM categories WHERE folder_name = ?1",
+            "SELECT id FROM categories WHERE LOWER(folder_name) = LOWER(?1)",
             params![folder_name],
             |row| row.get(0),
         )
@@ -302,66 +302,82 @@ pub fn upsert_scanned_book_with_source(
     Ok((book_id, outcome))
 }
 
-/// Look up an indexed book's fast-scan fingerprint: `(id, file_size, file_mtime_ms, missing)`.
+/// Look up an indexed book's fast-scan fingerprint: `(id, file_size, file_mtime_ms, missing, cover_cache_path)`.
 pub fn get_book_scan_fingerprint(
     conn: &Connection,
     relative_path: &str,
-) -> Result<Option<(i64, i64, i64, i64)>> {
+) -> Result<Option<(i64, i64, i64, i64, Option<String>)>> {
     conn.query_row(
-        "SELECT id, file_size, file_mtime_ms, missing FROM books WHERE relative_path = ?1",
+        "SELECT id, file_size, file_mtime_ms, missing, cover_cache_path FROM books WHERE relative_path = ?1",
         params![relative_path],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )
     .optional()
 }
 
 /// Mark books missing only within the specified `source_id` scope (`None` for `./library/`).
-/// Disconnected external drives are skipped safely by not calling this for them.
+/// Diffs in Rust and updates in chunks of 500 so huge collections never exceed SQLite's variable limit.
 pub fn mark_missing_for_source_except(
     conn: &Connection,
     source_id: Option<i64>,
     seen_paths: &[String],
 ) -> Result<usize> {
-    let scope_clause = match source_id {
-        Some(_) => "source_id = ?1",
-        None => "source_id IS NULL",
+    let active_rows: Vec<(i64, String)> = match source_id {
+        Some(sid) => {
+            let mut stmt = conn.prepare(
+                "SELECT id, relative_path FROM books WHERE missing = 0 AND source_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![sid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>>>()?;
+            rows
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT id, relative_path FROM books WHERE missing = 0 AND source_id IS NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>>>()?;
+            rows
+        }
     };
 
-    if seen_paths.is_empty() {
-        return match source_id {
-            Some(sid) => conn.execute(
-                "UPDATE books SET missing = 1 WHERE missing = 0 AND source_id = ?1",
-                params![sid],
-            ),
-            None => conn.execute(
-                "UPDATE books SET missing = 1 WHERE missing = 0 AND source_id IS NULL",
-                [],
-            ),
-        };
+    if active_rows.is_empty() {
+        return Ok(0);
     }
 
-    let mut bind_values: Vec<rusqlite::types::Value> = Vec::with_capacity(seen_paths.len() + 1);
-    if let Some(sid) = source_id {
-        bind_values.push(rusqlite::types::Value::Integer(sid));
-    }
-    let start_idx = bind_values.len() + 1;
-    let placeholders = (0..seen_paths.len())
-        .map(|i| format!("?{}", start_idx + i))
-        .collect::<Vec<_>>()
-        .join(", ");
-    for p in seen_paths {
-        bind_values.push(rusqlite::types::Value::Text(p.clone()));
-    }
-
-    let sql = format!(
-        "UPDATE books SET missing = 1 WHERE missing = 0 AND {scope_clause} AND relative_path NOT IN ({placeholders})"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let refs: Vec<&dyn rusqlite::ToSql> = bind_values
-        .iter()
-        .map(|v| v as &dyn rusqlite::ToSql)
+    let seen_set: std::collections::HashSet<&str> =
+        seen_paths.iter().map(String::as_str).collect();
+    let missing_ids: Vec<i64> = active_rows
+        .into_iter()
+        .filter_map(|(id, rel)| (!seen_set.contains(rel.as_str())).then_some(id))
         .collect();
-    stmt.execute(refs.as_slice())
+
+    if missing_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut updated = 0usize;
+    for chunk in missing_ids.chunks(500) {
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("UPDATE books SET missing = 1 WHERE id IN ({placeholders})");
+        let bind_values: Vec<rusqlite::types::Value> = chunk
+            .iter()
+            .copied()
+            .map(rusqlite::types::Value::Integer)
+            .collect();
+        let refs: Vec<&dyn rusqlite::ToSql> = bind_values
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
+        updated += conn.execute(&sql, refs.as_slice())?;
+    }
+
+    Ok(updated)
 }
 
 /// Resolve a book's absolute path on disk from either the portable `./library/`
@@ -540,26 +556,6 @@ pub fn remove_library_source(conn: &Connection, source_id: i64) -> Result<usize>
     conn.execute("DELETE FROM library_sources WHERE id = ?1", params![source_id])
 }
 
-pub fn mark_missing_except(conn: &Connection, seen_paths: &[String]) -> Result<usize> {
-    if seen_paths.is_empty() {
-        return conn.execute("UPDATE books SET missing = 1 WHERE missing = 0", []);
-    }
-
-    let placeholders = std::iter::repeat("?")
-        .take(seen_paths.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "UPDATE books SET missing = 1 WHERE missing = 0 AND relative_path NOT IN ({placeholders})"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let params_refs: Vec<&dyn rusqlite::ToSql> = seen_paths
-        .iter()
-        .map(|s| s as &dyn rusqlite::ToSql)
-        .collect();
-    stmt.execute(params_refs.as_slice())
-}
-
 pub fn sync_book_fts(conn: &Connection, book_id: i64) -> Result<()> {
     conn.execute("DELETE FROM books_fts WHERE book_id = ?1", params![book_id])?;
 
@@ -591,18 +587,10 @@ pub fn sync_book_fts(conn: &Connection, book_id: i64) -> Result<()> {
         |r| r.get(0),
     )?;
 
-    let notes_text: String = conn.query_row(
-        "SELECT COALESCE(GROUP_CONCAT(COALESCE(h.quote, '') || ' ' || COALESCE(h.note, ''), ' '), '')
-         FROM highlights h
-         WHERE h.book_id = ?1",
-        params![book_id],
-        |r| r.get(0),
-    )?;
-
     conn.execute(
         "INSERT INTO books_fts (book_id, title, author, series_name, description, tags_text, notes_text)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![book_id, title, author, series_name, description, tags_text, notes_text],
+        params![book_id, title, author, series_name, description, tags_text, ""],
     )?;
 
     Ok(())
@@ -727,15 +715,13 @@ pub fn list_books(conn: &Connection, query: &BookListQuery) -> Result<Vec<BookLi
 }
 
 /// Convert arbitrary user text into a safe FTS5 prefix match expression.
+/// Splits on punctuation so titles like `Re:Zero`, `Steins;Gate`, `Fate/stay`,
+/// `Ranma 1/2`, and `JoJo's` match FTS5 unicode61 tokens accurately.
 fn build_safe_fts_query(raw: &str) -> Option<String> {
     let mut terms = Vec::new();
-    for piece in raw.split_whitespace() {
-        let cleaned: String = piece
-            .chars()
-            .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
-        if !cleaned.is_empty() {
-            let escaped = cleaned.replace('"', "\"\"");
+    for piece in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if !piece.is_empty() {
+            let escaped = piece.replace('"', "\"\"");
             terms.push(format!("\"{escaped}\"*"));
         }
     }
@@ -837,7 +823,7 @@ mod tests {
         )
         .expect("insert");
 
-        mark_missing_except(&conn, &[]).expect("mark missing");
+        mark_missing_for_source_except(&conn, None, &[]).expect("mark missing");
 
         let (id2, outcome2) = upsert_scanned_book(
             &conn,
@@ -857,6 +843,31 @@ mod tests {
 
         assert_eq!(id1, id2);
         assert_eq!(outcome2, UpsertOutcome::Updated);
+    }
+
+    #[test]
+    fn fts_query_splits_punctuation_titles() {
+        assert_eq!(build_safe_fts_query("Re:Zero"), Some("\"Re\"* \"Zero\"*".to_string()));
+        assert_eq!(
+            build_safe_fts_query("Steins;Gate"),
+            Some("\"Steins\"* \"Gate\"*".to_string())
+        );
+        assert_eq!(
+            build_safe_fts_query("Fate/stay"),
+            Some("\"Fate\"* \"stay\"*".to_string())
+        );
+        assert_eq!(build_safe_fts_query("JoJo's"), Some("\"JoJo\"* \"s\"*".to_string()));
+    }
+
+    #[test]
+    fn ensure_category_is_case_insensitive() {
+        let conn = Connection::open_in_memory().expect("in memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
+        migrations::run_migrations(&conn).expect("migrations");
+
+        let id1 = ensure_category(&conn, "Books").expect("Books");
+        let id2 = ensure_category(&conn, "books").expect("books");
+        assert_eq!(id1, id2);
     }
 
     #[test]

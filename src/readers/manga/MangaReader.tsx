@@ -82,11 +82,18 @@ export interface MangaPageMeta {
   nextVolumeTitle: string | null;
 }
 
+export interface MangaJumpRequest {
+  page: number;
+  seq: number;
+}
+
 export interface MangaReaderProps {
   book: BookListItem;
   settings: AppSettings;
-  /** Optional external page navigation target (e.g. from ReaderShell ToC or bookmark click). */
-  jumpToPage?: number | null;
+  /** Optional external page navigation request (monotonic seq so layout switches never re-jump). */
+  jumpRequest?: MangaJumpRequest | null;
+  /** Optional explicit direction change signal from Appearance drawer (overrides comic/manga defaults). */
+  directionRequest?: { direction: MangaDirection; seq: number } | null;
   /** Fires whenever the user advances pages/spreads so host can persist reading progress. */
   onProgressChange?: (update: MangaProgressUpdate) => void;
   /** Fires when user activates seamless transition to the next volume/chapter in series. */
@@ -120,7 +127,8 @@ function base64ToBlobUrl(base64: string, mimeType: string): string {
 export function MangaReader({
   book,
   settings,
-  jumpToPage,
+  jumpRequest,
+  directionRequest,
   onProgressChange,
   onNextVolume,
   onPageMetaChange,
@@ -152,9 +160,14 @@ export function MangaReader({
     Record<number, { width: number; height: number }>
   >({});
 
-  // Fallback map from entryPath -> object URL when olive:// protocol falls back to IPC streaming.
+  // Fallback map from `${bookId}:${entryPath}` -> object URL when olive:// protocol falls back to IPC streaming.
   const [ipcImageUrls, setIpcImageUrls] = useState<Record<string, string>>({});
-  const [useIpcMode, setUseIpcMode] = useState<boolean>(false);
+  const [ipcFallbackKeys, setIpcFallbackKeys] = useState<Record<string, true>>({});
+  const [failedIpcKeys, setFailedIpcKeys] = useState<Record<string, true>>({});
+  const [webtoonScrollBounds, setWebtoonScrollBounds] = useState<{
+    canPrev: boolean;
+    canNext: boolean;
+  }>({ canPrev: false, canNext: false });
 
   const blobCacheRef = useRef<Map<string, string>>(new Map());
   const inflightIpcRef = useRef<Set<string>>(new Set());
@@ -162,6 +175,16 @@ export function MangaReader({
   const lastReportedAnchorRef = useRef<string>("");
   const lastSettingsLayoutRef = useRef<MangaLayoutMode>(settings.mangaLayout);
   const lastSettingsDirRef = useRef<MangaDirection>(settings.mangaDirection);
+  const lastHandledJumpSeqRef = useRef<number>(-1);
+  const lastHandledDirSeqRef = useRef<number>(-1);
+  const activeBookIdRef = useRef<number>(book.id);
+  activeBookIdRef.current = book.id;
+  const mountedRef = useRef<boolean>(true);
+  const suppressWebtoonObserverUntilRef = useRef<number>(0);
+  const pendingWebtoonScrollPageRef = useRef<number | null>(null);
+  const prevLayoutRef = useRef<MangaLayoutMode>(layout);
+  const currentPageIndexRef = useRef<number>(currentPageIndex);
+  currentPageIndexRef.current = currentPageIndex;
 
   const stageScrollRef = useRef<HTMLDivElement | null>(null);
   const webtoonRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -175,12 +198,24 @@ export function MangaReader({
     prefetchedUrlsRef.current.clear();
   }, []);
 
-  // Revoke object URLs on unmount.
+  // Revoke object URLs and track mount state.
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       revokeAllCachedBlobs();
     };
   }, [revokeAllCachedBlobs]);
+
+  // Apply explicit direction changes from Appearance drawer (even on comics where default differs).
+  useEffect(() => {
+    if (!directionRequest || directionRequest.seq === lastHandledDirSeqRef.current) {
+      return;
+    }
+    lastHandledDirSeqRef.current = directionRequest.seq;
+    lastSettingsDirRef.current = directionRequest.direction;
+    setDirection(directionRequest.direction);
+  }, [directionRequest]);
 
   // Mirror Appearance drawer settings changes if the user edits them while reading.
   useEffect(() => {
@@ -200,10 +235,14 @@ export function MangaReader({
     revokeAllCachedBlobs();
     setManifest(null);
     setIpcImageUrls({});
+    setIpcFallbackKeys({});
+    setFailedIpcKeys({});
     setMeasuredDims({});
     setErrorMessage(null);
     setLoading(true);
     lastReportedAnchorRef.current = "";
+    lastHandledJumpSeqRef.current = -1;
+    pendingWebtoonScrollPageRef.current = null;
 
     const loadManifest = async () => {
       if (!isTauriRuntime()) {
@@ -229,19 +268,23 @@ export function MangaReader({
           settings
         );
 
+        const initialPage = Math.max(
+          0,
+          Math.min(
+            Math.max(0, loaded.pages.length - 1),
+            loaded.initialPageIndex || 0
+          )
+        );
+        if (defaults.layout === "webtoon" && initialPage > 0) {
+          pendingWebtoonScrollPageRef.current = initialPage;
+          suppressWebtoonObserverUntilRef.current = Date.now() + 900;
+        }
+
         setManifest(loaded);
         setDirection(defaults.direction);
         setLayout(defaults.layout);
         setCoverOffset(defaults.coverOffset);
-        setCurrentPageIndex(
-          Math.max(
-            0,
-            Math.min(
-              Math.max(0, loaded.pages.length - 1),
-              loaded.initialPageIndex || 0
-            )
-          )
-        );
+        setCurrentPageIndex(initialPage);
         setLoading(false);
       } catch (err) {
         if (cancelled) return;
@@ -300,26 +343,64 @@ export function MangaReader({
 
   const activeSlot = slots[currentSlotIndex];
 
-  // Handle external jump requests (ToC / bookmark selection).
+  // Remember target page when switching into webtoon mode so observer doesn't reset to page 0.
   useEffect(() => {
-    if (jumpToPage == null || !manifest || manifest.pages.length === 0) {
+    if (prevLayoutRef.current !== layout) {
+      if (layout === "webtoon" && currentPageIndexRef.current > 0) {
+        pendingWebtoonScrollPageRef.current = currentPageIndexRef.current;
+        suppressWebtoonObserverUntilRef.current = Date.now() + 900;
+      }
+      prevLayoutRef.current = layout;
+    }
+  }, [layout]);
+
+  // Execute pending webtoon scroll-to-page once webtoon items mount.
+  useEffect(() => {
+    if (layout !== "webtoon" || loading || !manifest) return;
+    const targetPage = pendingWebtoonScrollPageRef.current;
+    if (targetPage === null) return;
+    pendingWebtoonScrollPageRef.current = null;
+    suppressWebtoonObserverUntilRef.current = Date.now() + 800;
+
+    const raf1 = requestAnimationFrame(() => {
+      const el = webtoonRefs.current.get(targetPage);
+      if (el) {
+        el.scrollIntoView({ behavior: "auto", block: "start" });
+      }
+    });
+    return () => cancelAnimationFrame(raf1);
+  }, [effectivePages.length, layout, loading, manifest]);
+
+  // Handle external jump requests (ToC / bookmark selection) exactly once per request seq.
+  useEffect(() => {
+    if (!jumpRequest || !manifest || manifest.pages.length === 0) {
       return;
     }
-    const clamped = Math.max(0, Math.min(manifest.pages.length - 1, jumpToPage));
+    if (jumpRequest.seq === lastHandledJumpSeqRef.current) {
+      return;
+    }
+    lastHandledJumpSeqRef.current = jumpRequest.seq;
+
+    const clamped = Math.max(0, Math.min(manifest.pages.length - 1, jumpRequest.page));
     setCurrentPageIndex(clamped);
 
     if (layout === "webtoon") {
+      suppressWebtoonObserverUntilRef.current = Date.now() + 800;
       const el = webtoonRefs.current.get(clamped);
       if (el) {
         el.scrollIntoView({ behavior: "auto", block: "start" });
+      } else {
+        pendingWebtoonScrollPageRef.current = clamped;
       }
     } else if (stageScrollRef.current) {
       stageScrollRef.current.scrollTop = 0;
     }
-  }, [jumpToPage, layout, manifest]);
+    // Intentionally omit `layout` so changing layout later never re-triggers an old jump.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jumpRequest, manifest]);
 
   // Load a page via `read_manga_page` IPC (backed by the Rust 96 MB LRU cache)
-  // into our bounded client-side blob URL cache.
+  // into our bounded client-side blob URL cache keyed by `${bookId}:${entryPath}`.
   const fetchPageViaIpc = useCallback(
     async (bookId: number, entryPath: string) => {
       if (!isTauriRuntime()) return;
@@ -343,35 +424,41 @@ export function MangaReader({
         });
         const blobUrl = base64ToBlobUrl(dto.dataBase64, dto.mimeType);
 
+        if (!mountedRef.current || activeBookIdRef.current !== bookId) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
+
         // Maintain bounded LRU client blob cache.
         const map = blobCacheRef.current;
         if (map.has(cacheKey)) {
           URL.revokeObjectURL(blobUrl);
         } else {
           map.set(cacheKey, blobUrl);
-          let evictedEntryPath: string | null = null;
+          let evictedKey: string | null = null;
           if (map.size > CLIENT_BLOB_CACHE_LIMIT) {
             const oldestKey = map.keys().next().value as string | undefined;
             if (oldestKey) {
               const oldUrl = map.get(oldestKey);
               map.delete(oldestKey);
               if (oldUrl) URL.revokeObjectURL(oldUrl);
-              const sepIdx = oldestKey.indexOf(":");
-              if (sepIdx >= 0) {
-                evictedEntryPath = oldestKey.slice(sepIdx + 1);
-              }
+              evictedKey = oldestKey;
             }
           }
           setIpcImageUrls((prev) => {
-            const next = { ...prev, [entryPath]: blobUrl };
-            if (evictedEntryPath && evictedEntryPath !== entryPath) {
-              delete next[evictedEntryPath];
+            const next = { ...prev, [cacheKey]: blobUrl };
+            if (evictedKey && evictedKey !== cacheKey) {
+              delete next[evictedKey];
             }
             return next;
           });
         }
       } catch {
-        // Individual page error handled cleanly by placeholder state.
+        if (mountedRef.current && activeBookIdRef.current === bookId) {
+          setFailedIpcKeys((prev) =>
+            prev[cacheKey] ? prev : { ...prev, [cacheKey]: true }
+          );
+        }
       } finally {
         inflightIpcRef.current.delete(cacheKey);
       }
@@ -379,50 +466,22 @@ export function MangaReader({
     []
   );
 
-  // Resolve image src for a given page (olive:// streaming first, automatic IPC fallback).
+  // Resolve image src for a given page (olive:// streaming first, per-page IPC fallback).
   const resolveImageSrc = useCallback(
     (page: MangaPageItem): string => {
-      const cachedIpc = ipcImageUrls[page.resourcePath];
+      const bookId = manifest?.bookId ?? book.id;
+      const cacheKey = `${bookId}:${page.resourcePath}`;
+      const cachedIpc = ipcImageUrls[cacheKey];
       if (cachedIpc) {
         return cachedIpc;
       }
-      if (useIpcMode) {
+      if (ipcFallbackKeys[cacheKey]) {
         return "";
       }
       return page.url;
     },
-    [ipcImageUrls, useIpcMode]
+    [book.id, ipcFallbackKeys, ipcImageUrls, manifest?.bookId]
   );
-
-  // Trigger IPC loads for currently visible pages when IPC fallback mode is active.
-  useEffect(() => {
-    if (!manifest || !useIpcMode) return;
-    if (layout === "webtoon") {
-      const start = Math.max(0, currentPageIndex - 1);
-      const end = Math.min(effectivePages.length - 1, currentPageIndex + 3);
-      for (let i = start; i <= end; i += 1) {
-        const page = effectivePages[i];
-        if (page) {
-          void fetchPageViaIpc(manifest.bookId, page.resourcePath);
-        }
-      }
-      return;
-    }
-
-    if (activeSlot) {
-      for (const page of activeSlot.readingPages) {
-        void fetchPageViaIpc(manifest.bookId, page.resourcePath);
-      }
-    }
-  }, [
-    activeSlot,
-    currentPageIndex,
-    effectivePages,
-    fetchPageViaIpc,
-    layout,
-    manifest,
-    useIpcMode,
-  ]);
 
   // Background prefetch N-1, N+1, N+2 pages quietly without blocking rendering.
   useEffect(() => {
@@ -440,8 +499,11 @@ export function MangaReader({
       const page = effectivePages[idx];
       if (!page) continue;
 
-      if (useIpcMode) {
-        void fetchPageViaIpc(manifest.bookId, page.resourcePath);
+      const cacheKey = `${manifest.bookId}:${page.resourcePath}`;
+      if (ipcFallbackKeys[cacheKey]) {
+        if (!failedIpcKeys[cacheKey]) {
+          void fetchPageViaIpc(manifest.bookId, page.resourcePath);
+        }
       } else if (!prefetchedUrlsRef.current.has(page.url)) {
         prefetchedUrlsRef.current.add(page.url);
         const img = new Image();
@@ -453,14 +515,15 @@ export function MangaReader({
     currentPageIndex,
     currentSlotIndex,
     effectivePages,
+    failedIpcKeys,
     fetchPageViaIpc,
+    ipcFallbackKeys,
     layout,
     manifest,
     slots,
-    useIpcMode,
   ]);
 
-  // Emit progress updates whenever the active page/spread changes.
+  // Emit progress updates whenever the active page/spread/endIndex/status changes.
   useEffect(() => {
     if (!manifest || effectivePages.length === 0) return;
 
@@ -476,9 +539,10 @@ export function MangaReader({
         : currentPageIndex > 0 || percent > 0
           ? "reading"
           : "unread";
+    const dedupeKey = `${manifest.bookId}:${anchor}:${endIndex}:${readingStatus}`;
 
-    if (onProgressChange && lastReportedAnchorRef.current !== anchor) {
-      lastReportedAnchorRef.current = anchor;
+    if (onProgressChange && lastReportedAnchorRef.current !== dedupeKey) {
+      lastReportedAnchorRef.current = dedupeKey;
       onProgressChange({
         bookId: manifest.bookId,
         pageIndex: currentPageIndex,
@@ -531,25 +595,45 @@ export function MangaReader({
     zoomPercent,
   ]);
 
-  // Webtoon IntersectionObserver to track the currently visible page while scrolling.
+  // Webtoon viewport-center IntersectionObserver + scroll bounds tracking.
   useEffect(() => {
     if (layout !== "webtoon" || !stageScrollRef.current || effectivePages.length === 0) {
       return;
     }
 
     const root = stageScrollRef.current;
+    const updateScrollBounds = () => {
+      const canPrev = root.scrollTop > 2;
+      const canNext = root.scrollTop + root.clientHeight < root.scrollHeight - 2;
+      setWebtoonScrollBounds((prev) =>
+        prev.canPrev === canPrev && prev.canNext === canNext
+          ? prev
+          : { canPrev, canNext }
+      );
+    };
+
     const observer = new IntersectionObserver(
       (entries) => {
+        if (Date.now() < suppressWebtoonObserverUntilRef.current) {
+          return;
+        }
         let bestIndex: number | null = null;
-        let bestRatio = 0;
+        let bestDist = Infinity;
+        const rootCenter = root.getBoundingClientRect().top + root.clientHeight / 2;
+
         for (const entry of entries) {
-          if (entry.isIntersecting && entry.intersectionRatio >= bestRatio) {
+          if (entry.isIntersecting) {
             const raw = entry.target.getAttribute("data-page-index");
             if (raw != null) {
               const parsed = Number(raw);
               if (Number.isFinite(parsed)) {
-                bestRatio = entry.intersectionRatio;
-                bestIndex = parsed;
+                const rect = entry.boundingClientRect;
+                const center = rect.top + rect.height / 2;
+                const dist = Math.abs(center - rootCenter);
+                if (dist < bestDist) {
+                  bestDist = dist;
+                  bestIndex = parsed;
+                }
               }
             }
           }
@@ -560,7 +644,8 @@ export function MangaReader({
       },
       {
         root,
-        threshold: [0.15, 0.4, 0.65],
+        rootMargin: "-45% 0px -45% 0px",
+        threshold: 0,
       }
     );
 
@@ -568,17 +653,28 @@ export function MangaReader({
       observer.observe(el);
     }
 
-    return () => observer.disconnect();
-  }, [effectivePages.length, layout]);
+    updateScrollBounds();
+    root.addEventListener("scroll", updateScrollBounds, { passive: true });
+    window.addEventListener("resize", updateScrollBounds);
+
+    return () => {
+      observer.disconnect();
+      root.removeEventListener("scroll", updateScrollBounds);
+      window.removeEventListener("resize", updateScrollBounds);
+    };
+  }, [effectivePages.length, layout, loading, zoomPercent, fitMode]);
 
   const canGoPrev =
-    layout === "webtoon" ? currentPageIndex > 0 : currentSlotIndex > 0;
+    layout === "webtoon" ? webtoonScrollBounds.canPrev : currentSlotIndex > 0;
   const canGoNext =
     layout === "webtoon"
-      ? currentPageIndex < effectivePages.length - 1
+      ? webtoonScrollBounds.canNext
       : currentSlotIndex < slots.length - 1;
   const isAtEnd =
-    effectivePages.length > 0 && !canGoNext;
+    effectivePages.length > 0 &&
+    (layout === "webtoon"
+      ? !webtoonScrollBounds.canNext && currentPageIndex >= effectivePages.length - 1
+      : !canGoNext);
 
   const goToSlot = useCallback(
     (targetSlotIndex: number) => {
@@ -679,19 +775,27 @@ export function MangaReader({
       prevPrimary.trim().toLowerCase() === "arrowleft";
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isModalOverlayOpen()) {
+      if (isModalOverlayOpen({ includeReaderDrawer: true })) {
         return;
       }
 
       const target = event.target as HTMLElement | null;
-      const isFormField =
+      const isTextInput =
         target != null &&
-        (target.tagName === "INPUT" ||
+        ((target.tagName === "INPUT" &&
+          (target as HTMLInputElement).type !== "range") ||
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
           target.isContentEditable);
 
-      if (isFormField) {
+      if (isTextInput) {
+        return;
+      }
+
+      if (
+        event.key === " " &&
+        target?.closest("button, a, [role='button'], summary")
+      ) {
         return;
       }
 
@@ -701,6 +805,7 @@ export function MangaReader({
         !event.ctrlKey &&
         !event.metaKey &&
         !event.altKey &&
+        !event.shiftKey &&
         (event.key === "ArrowLeft" || event.key === "ArrowRight")
       ) {
         if (layout !== "webtoon") {
@@ -794,23 +899,23 @@ export function MangaReader({
 
     const onMouseDown = (event: globalThis.MouseEvent) => {
       if (event.button !== 3 && event.button !== 4) return;
-      if (isModalOverlayOpen()) return;
+      if (isModalOverlayOpen({ includeReaderDrawer: true })) return;
 
       if (matchesAnyMouseShortcut(event, nextBindings)) {
         event.preventDefault();
-        event.stopPropagation();
+        event.stopImmediatePropagation();
         goNext();
       } else if (matchesAnyMouseShortcut(event, prevBindings)) {
         event.preventDefault();
-        event.stopPropagation();
+        event.stopImmediatePropagation();
         goPrev();
       }
     };
 
-    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keydown", onKeyDown);
     window.addEventListener("mousedown", onMouseDown);
     return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("mousedown", onMouseDown);
     };
   }, [
@@ -836,6 +941,14 @@ export function MangaReader({
 
       const rect = event.currentTarget.getBoundingClientRect();
       if (rect.width <= 0) return;
+
+      // Ignore clicks/drags on vertical or horizontal scrollbars.
+      if (
+        event.clientX >= rect.left + event.currentTarget.clientWidth ||
+        event.clientY >= rect.top + event.currentTarget.clientHeight
+      ) {
+        return;
+      }
 
       const relativeX = (event.clientX - rect.left) / rect.width;
       if (relativeX <= 0.3) {
@@ -887,12 +1000,19 @@ export function MangaReader({
   const handleImageError = useCallback(
     (page: MangaPageItem) => {
       if (!manifest) return;
-      if (!useIpcMode) {
-        setUseIpcMode(true);
+      const cacheKey = `${manifest.bookId}:${page.resourcePath}`;
+      if (ipcFallbackKeys[cacheKey]) {
+        setFailedIpcKeys((prev) =>
+          prev[cacheKey] ? prev : { ...prev, [cacheKey]: true }
+        );
+        return;
       }
+      setIpcFallbackKeys((prev) =>
+        prev[cacheKey] ? prev : { ...prev, [cacheKey]: true }
+      );
       void fetchPageViaIpc(manifest.bookId, page.resourcePath);
     },
-    [fetchPageViaIpc, manifest, useIpcMode]
+    [fetchPageViaIpc, ipcFallbackKeys, manifest]
   );
 
   const handleScrubberChange = useCallback(
@@ -924,13 +1044,11 @@ export function MangaReader({
   );
 
   const toggleDirection = useCallback(() => {
-    setDirection((prev) => {
-      const next: MangaDirection = prev === "rtl" ? "ltr" : "rtl";
-      lastSettingsDirRef.current = next;
-      onUpdateSettings?.({ mangaDirection: next });
-      return next;
-    });
-  }, [onUpdateSettings]);
+    const next: MangaDirection = direction === "rtl" ? "ltr" : "rtl";
+    lastSettingsDirRef.current = next;
+    setDirection(next);
+    onUpdateSettings?.({ mangaDirection: next });
+  }, [direction, onUpdateSettings]);
 
   const zoomFrameStyle: CSSProperties = useMemo(() => {
     if (fitMode === "custom") {
@@ -1219,7 +1337,9 @@ export function MangaReader({
                 style={zoomFrameStyle}
               >
                 {activeSlot.visualPages.map((page, slotPos) => {
+                  const cacheKey = `${manifest?.bookId ?? book.id}:${page.resourcePath}`;
                   const src = resolveImageSrc(page);
+                  const failed = Boolean(failedIpcKeys[cacheKey]);
                   return (
                     <div
                       key={`${manifest?.bookId ?? book.id}-${page.index}`}
@@ -1229,7 +1349,11 @@ export function MangaReader({
                         !activeSlot.isSolo && slotPos === 1 ? "is-right-leaf" : ""
                       }`}
                     >
-                      {src ? (
+                      {failed ? (
+                        <div className="manga-page-placeholder">
+                          Unable to load page {page.index + 1}
+                        </div>
+                      ) : src ? (
                         <img
                           src={src}
                           alt={`${manifest?.title ?? book.title} — Page ${page.index + 1}`}
@@ -1258,7 +1382,13 @@ export function MangaReader({
           {!loading && !errorMessage && layout === "webtoon" && effectivePages.length > 0 && (
             <div className="manga-webtoon-column" style={zoomFrameStyle}>
               {effectivePages.map((page) => {
+                const cacheKey = `${manifest?.bookId ?? book.id}:${page.resourcePath}`;
                 const src = resolveImageSrc(page);
+                const failed = Boolean(failedIpcKeys[cacheKey]);
+                const itemAspectStyle: CSSProperties | undefined =
+                  page.width && page.height && page.height > 0
+                    ? { aspectRatio: `${page.width} / ${page.height}` }
+                    : undefined;
                 return (
                   <div
                     key={`${manifest?.bookId ?? book.id}-strip-${page.index}`}
@@ -1271,12 +1401,18 @@ export function MangaReader({
                       }
                     }}
                     className="manga-webtoon-item"
+                    style={itemAspectStyle}
                   >
-                    {src ? (
+                    {failed ? (
+                      <div className="manga-page-placeholder is-webtoon">
+                        Unable to load page {page.index + 1}
+                      </div>
+                    ) : src ? (
                       <img
                         src={src}
                         alt={`${manifest?.title ?? book.title} — Page ${page.index + 1}`}
                         className="manga-webtoon-img"
+                        style={itemAspectStyle}
                         loading="lazy"
                         decoding="async"
                         draggable={false}
@@ -1344,6 +1480,7 @@ export function MangaReader({
             dir={scrubberDir}
             disabled={effectivePages.length <= 1}
             onChange={handleScrubberChange}
+            onPointerUp={(e) => e.currentTarget.blur()}
             aria-label="Jump to page"
           />
         </div>

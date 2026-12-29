@@ -89,7 +89,7 @@ export function MetadataEditorDrawer({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Sync form fields and load existing tags whenever the edited book changes.
+  // Sync form fields and load existing tags only when switching to a different book.
   useEffect(() => {
     setTitle(book.title);
     setAuthor(book.author ?? "");
@@ -138,19 +138,22 @@ export function MetadataEditorDrawer({
     return () => {
       cancelled = true;
     };
-  }, [book, shelves]);
+    // Intentionally keyed on book.id so background refreshes never wipe unsaved edits.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [book.id]);
 
-  // Dismiss drawer cleanly on Escape.
+  // Dismiss drawer cleanly on Escape unless a save or delete is in flight.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (isSaving || isDeleting) return;
         event.preventDefault();
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  }, [isDeleting, isSaving, onClose]);
 
   const parsedTags = parseTagsInput(tagsInput);
 
@@ -298,7 +301,9 @@ export function MetadataEditorDrawer({
     <>
       <div
         className="settings-backdrop"
-        onClick={onClose}
+        onClick={() => {
+          if (!isSaving && !isDeleting) onClose();
+        }}
         aria-hidden="true"
       />
       <aside
@@ -726,7 +731,9 @@ export function MetadataEditorDrawer({
               borderRadius: 0,
             }}
           >
-            ./library/{book.relativePath}
+            {book.sourceId != null
+              ? `Linked (${book.sourceLabel ?? "External Folder"}): ${book.relativePath.replace(/^linked\/\d+\//, "")}`
+              : `./library/${book.relativePath}`}
           </div>
 
           {/* Save / Cancel Bar */}
@@ -801,35 +808,52 @@ export function MetadataEditorDrawer({
                 </div>
 
                 <p className="desk-meta" style={{ margin: 0, lineHeight: 1.5 }}>
-                  Removing deletes the library entry, reading progress, bookmarks,
-                  highlights, and cached cover thumbnail from SQLite.
+                  Removing deletes the library entry, reading progress,
+                  bookmarks, and cached cover thumbnail from SQLite.
                 </p>
 
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "flex-start",
-                    gap: 8,
-                    padding: "8px 10px",
-                    border: "1px solid var(--border-subtle)",
-                    backgroundColor: "var(--bg-surface)",
-                    fontSize: 12,
-                    cursor: "pointer",
-                    borderRadius: 0,
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={deleteFromDisk}
-                    onChange={(e) => setDeleteFromDisk(e.target.checked)}
-                    style={{ marginTop: 2 }}
-                  />
-                  <span>
-                    Also permanently delete{" "}
-                    <code>./library/{book.relativePath}</code> from disk (cannot
-                    be undone)
-                  </span>
-                </label>
+                {book.sourceId != null ? (
+                  <div
+                    style={{
+                      padding: "8px 10px",
+                      border: "1px solid var(--border-subtle)",
+                      backgroundColor: "var(--bg-surface)",
+                      fontSize: 12,
+                      color: "var(--ink-secondary)",
+                      borderRadius: 0,
+                    }}
+                  >
+                    This book is in a linked external folder. Removing it only
+                    clears the Olive Reader entry; your original file on disk
+                    will not be deleted.
+                  </div>
+                ) : (
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "flex-start",
+                      gap: 8,
+                      padding: "8px 10px",
+                      border: "1px solid var(--border-subtle)",
+                      backgroundColor: "var(--bg-surface)",
+                      fontSize: 12,
+                      cursor: "pointer",
+                      borderRadius: 0,
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={deleteFromDisk}
+                      onChange={(e) => setDeleteFromDisk(e.target.checked)}
+                      style={{ marginTop: 2 }}
+                    />
+                    <span>
+                      Also permanently delete{" "}
+                      <code>./library/{book.relativePath}</code> from disk (cannot
+                      be undone)
+                    </span>
+                  </label>
+                )}
 
                 <div style={{ display: "flex", gap: 8 }}>
                   <button

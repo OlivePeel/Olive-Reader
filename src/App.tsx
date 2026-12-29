@@ -34,9 +34,11 @@ import {
   deleteCustomCategory,
   deleteShelf,
   formatFileSize,
+  formatShortcutLabel,
   getPortablePaths,
   getReadingStats,
   getSettings,
+  isModalOverlayOpen,
   isTauriRuntime,
   listBooks,
   listBooksByIds,
@@ -78,8 +80,10 @@ export function App() {
   const [categories, setCategories] = useState<CategorySummary[]>([]);
   const [librarySources, setLibrarySources] = useState<LibrarySourceDto[]>([]);
   const [books, setBooks] = useState<BookListItem[]>([]);
+  const [continueReadingBooks, setContinueReadingBooks] = useState<BookListItem[]>([]);
   const [lastActiveBook, setLastActiveBook] = useState<BookListItem | null>(null);
   const [seriesList, setSeriesList] = useState<SeriesSummary[]>([]);
+  const [statsSeriesList, setStatsSeriesList] = useState<SeriesSummary[]>([]);
   const [shelves, setShelves] = useState<ShelfSummary[]>([]);
   const [customFonts, setCustomFonts] = useState<CustomFontEntry[]>([]);
 
@@ -94,6 +98,7 @@ export function App() {
   const [isScanning, setIsScanning] = useState<boolean>(false);
   const [lastScan, setLastScan] = useState<ScanSummary | null>(null);
   const [coverVersion, setCoverVersion] = useState<number>(0);
+  const [seriesDataVersion, setSeriesDataVersion] = useState<number>(0);
 
   const [selectedBook, setSelectedBook] = useState<BookListItem | null>(null);
   const [activeDrawer, setActiveDrawer] = useState<ReaderDrawerId | null>(null);
@@ -114,6 +119,7 @@ export function App() {
   } | null>(null);
   const [pendingDeleteCategory, setPendingDeleteCategory] =
     useState<CategorySummary | null>(null);
+  const [deleteCategoryError, setDeleteCategoryError] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<AppContextMenuState | null>(null);
   const [focusNewShelfTrigger, setFocusNewShelfTrigger] = useState<number>(0);
 
@@ -121,6 +127,9 @@ export function App() {
   const deleteShelfTitleId = useId();
   const deleteCategoryDialogRef = useRef<HTMLDialogElement | null>(null);
   const deleteCategoryTitleId = useId();
+  const booksReqIdRef = useRef<number>(0);
+  const seriesReqIdRef = useRef<number>(0);
+  const prevSurfaceRef = useRef<AppSurface>("menu");
 
   const [statsOpen, setStatsOpen] = useState<boolean>(false);
   const [statsData, setStatsData] = useState<ReadingStatsDto | null>(null);
@@ -216,6 +225,21 @@ export function App() {
           continue;
         }
 
+        const isSameAsCurrent =
+          entry.kind === "category"
+            ? !selectedSeries &&
+              activeShelfId === null &&
+              activeCategory === entry.categorySlug
+            : entry.kind === "shelf"
+              ? !selectedSeries && activeShelfId === entry.shelfId
+              : selectedSeries !== null &&
+                selectedSeries.id === entry.series.id;
+
+        if (isSameAsCurrent) {
+          nextIdx += delta;
+          continue;
+        }
+
         history.index = nextIdx;
         history.navigating = true;
 
@@ -236,7 +260,7 @@ export function App() {
         return;
       }
     },
-    [categories, shelves, seriesList]
+    [activeCategory, activeShelfId, categories, selectedSeries, shelves, seriesList]
   );
 
   const refreshBooks = useCallback(
@@ -246,9 +270,12 @@ export function App() {
       search: string,
       sort: SortMode
     ) => {
+      const reqId = booksReqIdRef.current + 1;
+      booksReqIdRef.current = reqId;
       try {
         if (shelfId !== null) {
           const shelfBooks = await listShelfBooks(shelfId);
+          if (booksReqIdRef.current !== reqId) return;
           const q = search.trim().toLowerCase();
           const filtered = q
             ? shelfBooks.filter(
@@ -257,10 +284,23 @@ export function App() {
                   (b.author ?? "").toLowerCase().includes(q) ||
                   (b.seriesName ?? "").toLowerCase().includes(q)
               )
-            : shelfBooks;
+            : shelfBooks.slice();
+          filtered.sort((a, b) => {
+            if (sort === "title") {
+              return a.title.localeCompare(b.title, undefined, {
+                numeric: true,
+                sensitivity: "base",
+              });
+            }
+            if (sort === "recent-read") {
+              return (b.lastReadAt ?? "").localeCompare(a.lastReadAt ?? "");
+            }
+            return b.id - a.id;
+          });
           setBooks(filtered);
         } else {
           const result = await listBooks({ categorySlug, search, sort });
+          if (booksReqIdRef.current !== reqId) return;
           setBooks(result);
         }
       } catch (err) {
@@ -280,12 +320,15 @@ export function App() {
   }, []);
 
   const refreshSeries = useCallback(async (categorySlug: string) => {
+    const reqId = seriesReqIdRef.current + 1;
+    seriesReqIdRef.current = reqId;
     try {
       const slugArg =
         categorySlug === "all" || categorySlug === "continue"
           ? undefined
           : categorySlug;
       const result = await listSeries(slugArg);
+      if (seriesReqIdRef.current !== reqId) return;
       setSeriesList(result);
     } catch (err) {
       console.error("Failed to list series:", err);
@@ -315,8 +358,8 @@ export function App() {
       const inProgress = await listBooks({
         categorySlug: "continue",
         sort: "recent-read",
-        limit: 1,
       });
+      setContinueReadingBooks(inProgress);
       if (inProgress[0]) {
         setLastActiveBook(inProgress[0]);
         return;
@@ -378,7 +421,7 @@ export function App() {
           listSeries(),
           listShelves(),
           loadCustomFonts(),
-          listBooks({ categorySlug: "continue", sort: "recent-read", limit: 1 }),
+          listBooks({ categorySlug: "continue", sort: "recent-read" }),
           listBooks({ sort: "recent-read", limit: 1 }),
         ]);
         if (!active) return;
@@ -387,6 +430,7 @@ export function App() {
         setCategories(loadedCategories);
         setLibrarySources(loadedSources);
         setSeriesList(loadedSeries);
+        setContinueReadingBooks(loadedContinue);
         const topRecent = loadedContinue[0] ?? loadedRecent[0];
         if (
           topRecent &&
@@ -472,6 +516,7 @@ export function App() {
             event.payload.paths &&
             event.payload.paths.length > 0
           ) {
+            setImportPreferredCategory(null);
             setImportInitialPaths(event.payload.paths);
             setImportOpen(true);
           }
@@ -492,14 +537,17 @@ export function App() {
     };
   }, [surface, importOpen]);
 
-  // Load reading stats whenever the Stats drawer opens.
+  // Load reading stats & unfiltered series list whenever the Stats drawer opens.
   useEffect(() => {
     if (!statsOpen) return;
     let active = true;
     setStatsLoading(true);
-    getReadingStats()
-      .then((data) => {
-        if (active) setStatsData(data);
+    Promise.all([getReadingStats(), listSeries()])
+      .then(([data, allSeries]) => {
+        if (active) {
+          setStatsData(data);
+          setStatsSeriesList(allSeries);
+        }
       })
       .catch((err) => console.error("Failed to load reading stats:", err))
       .finally(() => {
@@ -529,21 +577,96 @@ export function App() {
     };
   }, []);
 
+  // Refresh menu lists cleanly after returning from Reader (after ReaderShell unmounts & flushes progress).
+  useEffect(() => {
+    const prev = prevSurfaceRef.current;
+    prevSurfaceRef.current = surface;
+    if (prev === "reader" && surface === "menu") {
+      setSeriesDataVersion((v) => v + 1);
+      void Promise.all([
+        refreshBooks(activeCategory, activeShelfId, searchQuery, sortMode),
+        refreshSeries(activeCategory),
+        refreshLastActiveBook(),
+      ]);
+    }
+  }, [
+    surface,
+    activeCategory,
+    activeShelfId,
+    searchQuery,
+    sortMode,
+    refreshBooks,
+    refreshLastActiveBook,
+    refreshSeries,
+  ]);
+
   // Global keyboard & mouse shortcuts respecting `settings.shortcuts`.
   useEffect(() => {
+    const openSettingsCombo = settings.shortcuts.openSettings || "Ctrl+,";
+    const openSearchCombo = settings.shortcuts.openSearch || "Ctrl+F";
+
+    const hasChildBlockingModal = () =>
+      importOpen ||
+      managingShelf !== null ||
+      pendingDeleteShelf !== null ||
+      folderModal !== null ||
+      pendingDeleteCategory !== null ||
+      newBooksForProgress.length > 0 ||
+      editingBook !== null;
+
+    const isTextInputFocused = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      return Boolean(
+        target &&
+          ((target.tagName === "INPUT" &&
+            (target as HTMLInputElement).type !== "range") ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable)
+      );
+    };
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if (matchesShortcut(event, settings.shortcuts.openSettings || "Ctrl+,")) {
-        event.preventDefault();
-        setSettingsOpen((open) => !open);
-        return;
+      const hasModifier = event.ctrlKey || event.metaKey || event.altKey;
+      const typing = isTextInputFocused(event);
+
+      if (matchesShortcut(event, openSettingsCombo)) {
+        if (hasModifier || !typing) {
+          if (
+            importOpen ||
+            managingShelf !== null ||
+            pendingDeleteShelf !== null ||
+            folderModal !== null ||
+            pendingDeleteCategory !== null ||
+            newBooksForProgress.length > 0
+          ) {
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          setSettingsOpen((open) => {
+            const next = !open;
+            if (next) {
+              setStatsOpen(false);
+              setEditingBook(null);
+            }
+            return next;
+          });
+          return;
+        }
       }
 
       if (event.key === "Escape") {
+        if (hasChildBlockingModal() || contextMenu) {
+          return;
+        }
         if (settingsOpen) {
+          event.preventDefault();
           setSettingsOpen(false);
           return;
         }
         if (statsOpen) {
+          event.preventDefault();
           setStatsOpen(false);
           return;
         }
@@ -553,13 +676,14 @@ export function App() {
         surface === "menu" &&
         !settingsOpen &&
         !statsOpen &&
-        !editingBook &&
-        !importOpen &&
-        newBooksForProgress.length === 0 &&
-        matchesShortcut(event, settings.shortcuts.openSearch || "Ctrl+F")
+        !hasChildBlockingModal() &&
+        !isModalOverlayOpen() &&
+        matchesShortcut(event, openSearchCombo)
       ) {
-        event.preventDefault();
-        searchInputRef.current?.focus();
+        if (hasModifier || !typing) {
+          event.preventDefault();
+          searchInputRef.current?.focus();
+        }
       }
     };
 
@@ -568,16 +692,6 @@ export function App() {
         event.button !== MOUSE_BACK_BUTTON &&
         event.button !== MOUSE_FORWARD_BUTTON
       ) {
-        return;
-      }
-
-      if (matchesMouseShortcut(event, settings.shortcuts.openSettings)) {
-        event.preventDefault();
-        setSettingsOpen((open) => !open);
-        return;
-      }
-
-      if (surface !== "menu") {
         return;
       }
 
@@ -590,6 +704,34 @@ export function App() {
         folderModal !== null ||
         pendingDeleteCategory !== null ||
         newBooksForProgress.length > 0;
+
+      if (matchesMouseShortcut(event, openSettingsCombo)) {
+        if (
+          importOpen ||
+          managingShelf !== null ||
+          pendingDeleteShelf !== null ||
+          folderModal !== null ||
+          pendingDeleteCategory !== null ||
+          newBooksForProgress.length > 0
+        ) {
+          return;
+        }
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setSettingsOpen((open) => {
+          const next = !open;
+          if (next) {
+            setStatsOpen(false);
+            setEditingBook(null);
+          }
+          return next;
+        });
+        return;
+      }
+
+      if (surface !== "menu") {
+        return;
+      }
 
       if (blockingOverlayOpen) {
         return;
@@ -608,6 +750,13 @@ export function App() {
           event.preventDefault();
           setStatsOpen(false);
         }
+        return;
+      }
+
+      if (matchesMouseShortcut(event, openSearchCombo)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        searchInputRef.current?.focus();
         return;
       }
 
@@ -658,6 +807,7 @@ export function App() {
       const summary = await scanLibrary();
       setLastScan(summary);
       setCoverVersion((v) => v + 1);
+      setSeriesDataVersion((v) => v + 1);
       await Promise.all([
         refreshCategories(),
         refreshSeries(activeCategory),
@@ -707,15 +857,19 @@ export function App() {
       const localMatch = books.find((b) => b.id === bookId);
       if (localMatch) {
         setSelectedBook(localMatch);
+        setLastActiveBook(localMatch);
+        setStatsOpen(false);
         setActiveDrawer(null);
         setSurface("reader");
         return;
       }
       try {
-        const allBooks = await listBooks({});
-        const match = allBooks.find((b) => b.id === bookId);
+        const fetched = await listBooksByIds([bookId]);
+        const match = fetched[0];
         if (match) {
           setSelectedBook(match);
+          setLastActiveBook(match);
+          setStatsOpen(false);
           setActiveDrawer(null);
           setSurface("reader");
         }
@@ -729,20 +883,7 @@ export function App() {
   const handleBackToMenu = useCallback(() => {
     setActiveDrawer(null);
     setSurface("menu");
-    void Promise.all([
-      refreshBooks(activeCategory, activeShelfId, searchQuery, sortMode),
-      refreshSeries(activeCategory),
-      refreshLastActiveBook(),
-    ]);
-  }, [
-    activeCategory,
-    activeShelfId,
-    searchQuery,
-    sortMode,
-    refreshBooks,
-    refreshLastActiveBook,
-    refreshSeries,
-  ]);
+  }, []);
 
   const handleProgressPersisted = useCallback(
     (bookId: number, readingStatus: string, progressPercent: number) => {
@@ -769,12 +910,8 @@ export function App() {
 
   const handleCreateShelf = useCallback(
     async (name: string) => {
-      try {
-        await createShelf(name);
-        await refreshShelves();
-      } catch (err) {
-        console.error("Failed to create shelf:", err);
-      }
+      await createShelf(name);
+      await refreshShelves();
     },
     [refreshShelves]
   );
@@ -912,6 +1049,7 @@ export function App() {
 
   const handleDeleteCustomCategory = useCallback(
     async (category: CategorySummary) => {
+      setDeleteCategoryError(null);
       try {
         await deleteCustomCategory(category.id);
         setPendingDeleteCategory(null);
@@ -920,15 +1058,22 @@ export function App() {
         if (activeCategory === category.slug) {
           setActiveCategory("all");
         }
+        if (selectedSeries?.categorySlug === category.slug) {
+          setSelectedSeries(null);
+        }
+        setSeriesDataVersion((v) => v + 1);
         await Promise.all([
           refreshCategories(),
           refreshLibrarySources(),
           refreshSeries(nextCategory),
           refreshShelves(),
           refreshBooks(nextCategory, activeShelfId, searchQuery, sortMode),
+          refreshLastActiveBook(),
         ]);
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
         console.error("Failed to delete library folder:", err);
+        setDeleteCategoryError(msg);
       }
     },
     [
@@ -936,10 +1081,12 @@ export function App() {
       activeShelfId,
       refreshBooks,
       refreshCategories,
+      refreshLastActiveBook,
       refreshLibrarySources,
       refreshSeries,
       refreshShelves,
       searchQuery,
+      selectedSeries?.categorySlug,
       sortMode,
     ]
   );
@@ -947,8 +1094,10 @@ export function App() {
   const handleFolderModalSaved = useCallback(
     (saved: CategorySummary) => {
       setFolderModal(null);
+      setSeriesDataVersion((v) => v + 1);
       void Promise.all([
         refreshCategories(),
+        refreshLibrarySources(),
         refreshSeries(activeCategory),
         refreshBooks(activeCategory, activeShelfId, searchQuery, sortMode),
       ]);
@@ -964,6 +1113,7 @@ export function App() {
       folderModal?.mode,
       refreshBooks,
       refreshCategories,
+      refreshLibrarySources,
       refreshSeries,
       searchQuery,
       sortMode,
@@ -1033,6 +1183,7 @@ export function App() {
       if (result.scan.addedBookIds && result.scan.addedBookIds.length > 0) {
         setImportOpen(false);
         setImportInitialPaths([]);
+        setImportPreferredCategory(null);
         void promptProgressForAddedBooks(result.scan.addedBookIds);
       }
     },
@@ -1056,6 +1207,7 @@ export function App() {
       if (coverChanged) {
         setCoverVersion((v) => v + 1);
       }
+      setSeriesDataVersion((v) => v + 1);
       setSelectedBook((prev) =>
         prev && prev.id === updatedBook.id ? updatedBook : prev
       );
@@ -1064,6 +1216,7 @@ export function App() {
         refreshSeries(activeCategory),
         refreshShelves(),
         refreshBooks(activeCategory, activeShelfId, searchQuery, sortMode),
+        refreshLastActiveBook(),
       ]);
     },
     [
@@ -1073,6 +1226,7 @@ export function App() {
       sortMode,
       refreshBooks,
       refreshCategories,
+      refreshLastActiveBook,
       refreshSeries,
       refreshShelves,
     ]
@@ -1089,17 +1243,26 @@ export function App() {
       if (lastActiveBook?.id === bookId) {
         setLastActiveBook(null);
       }
+      setSeriesDataVersion((v) => v + 1);
       void Promise.all([
         refreshCategories(),
-        refreshSeries(activeCategory),
+        refreshSeries(activeCategory).then(() => undefined),
         refreshShelves(),
         refreshBooks(activeCategory, activeShelfId, searchQuery, sortMode),
         refreshLastActiveBook(),
       ]);
+      if (selectedSeries) {
+        void listSeries().then((all) => {
+          if (!all.some((s) => s.id === selectedSeries.id)) {
+            setSelectedSeries(null);
+          }
+        });
+      }
     },
     [
       selectedBook?.id,
       lastActiveBook?.id,
+      selectedSeries,
       activeCategory,
       activeShelfId,
       searchQuery,
@@ -1129,6 +1292,7 @@ export function App() {
           paths={paths}
           categories={categories}
           books={books}
+          continueReadingBooks={continueReadingBooks}
           lastActiveBook={lastActiveBook}
           seriesList={seriesList}
           shelves={shelves}
@@ -1136,17 +1300,22 @@ export function App() {
           activeShelfId={activeShelfId}
           selectedSeries={activeSeries}
           searchQuery={searchQuery}
+          searchShortcutLabel={formatShortcutLabel(
+            settings.shortcuts.openSearch || "Ctrl+F"
+          )}
           sortMode={sortMode}
           viewMode={viewMode}
           libraryCardSize={settings.libraryCardSize}
           isScanning={isScanning}
           lastScan={lastScan}
           coverVersion={coverVersion}
+          seriesDataVersion={seriesDataVersion}
           searchInputRef={searchInputRef}
           onSelectCategory={setActiveCategory}
           onSelectShelf={setActiveShelfId}
           onCreateShelf={handleCreateShelf}
           onDeleteShelf={handleDeleteShelf}
+          onRequestDeleteShelf={(shelf) => setPendingDeleteShelf(shelf)}
           onManageShelfBooks={(shelf) => setManagingShelf(shelf)}
           onAddBookToShelf={handleAddBookToShelf}
           onOpenContextMenu={handleOpenContextMenu}
@@ -1164,17 +1333,29 @@ export function App() {
           onEditCategory={(cat) => setFolderModal({ mode: "edit", category: cat })}
           onRequestDeleteCategory={(cat) => setPendingDeleteCategory(cat)}
           onSeriesProgressUpdated={() => {
-            setCoverVersion((v) => v + 1);
+            setSeriesDataVersion((v) => v + 1);
             void Promise.all([
               refreshBooks(activeCategory, activeShelfId, searchQuery, sortMode),
               refreshSeries(activeCategory),
               refreshLastActiveBook(),
             ]);
           }}
-          onEditBook={(book) => setEditingBook(book)}
-          onOpenStats={() => setStatsOpen(true)}
+          onEditBook={(book) => {
+            setSettingsOpen(false);
+            setStatsOpen(false);
+            setEditingBook(book);
+          }}
+          onOpenStats={() => {
+            setSettingsOpen(false);
+            setEditingBook(null);
+            setStatsOpen(true);
+          }}
           onOpenFolder={handleOpenFolder}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => {
+            setStatsOpen(false);
+            setEditingBook(null);
+            setSettingsOpen(true);
+          }}
           onOpenBook={handleOpenBook}
         />
       ) : (
@@ -1188,7 +1369,11 @@ export function App() {
           onBackToMenu={handleBackToMenu}
           onUpdateSettings={handleUpdateSettings}
           onOpenFolder={handleOpenFolder}
-          onEditBook={(book) => setEditingBook(book)}
+          onEditBook={(book) => {
+            setSettingsOpen(false);
+            setStatsOpen(false);
+            setEditingBook(book);
+          }}
           onSwitchBook={handleOpenBook}
           onSwitchBookById={(id) => void handleSwitchBookById(id)}
           onProgressPersisted={handleProgressPersisted}
@@ -1268,6 +1453,7 @@ export function App() {
           if (addedBookIds && addedBookIds.length > 0) {
             setImportOpen(false);
             setImportInitialPaths([]);
+            setImportPreferredCategory(null);
             void promptProgressForAddedBooks(addedBookIds);
           }
         }}
@@ -1365,8 +1551,14 @@ export function App() {
         className="olive-modal-dialog"
         style={{ width: "min(440px, calc(100vw - 32px))" }}
         aria-labelledby={deleteCategoryTitleId}
-        onCancel={() => setPendingDeleteCategory(null)}
-        onClose={() => setPendingDeleteCategory(null)}
+        onCancel={() => {
+          setPendingDeleteCategory(null);
+          setDeleteCategoryError(null);
+        }}
+        onClose={() => {
+          setPendingDeleteCategory(null);
+          setDeleteCategoryError(null);
+        }}
       >
         <header className="progress-modal-header">
           <div style={{ minWidth: 0 }}>
@@ -1377,6 +1569,11 @@ export function App() {
               Only this custom library folder will be removed. Any books inside
               it will be moved safely to Books, and no files will be deleted.
             </p>
+            {deleteCategoryError && (
+              <p className="desk-meta" role="alert" style={{ marginTop: 8 }}>
+                {deleteCategoryError}
+              </p>
+            )}
           </div>
         </header>
         <footer className="progress-modal-footer">
@@ -1386,7 +1583,10 @@ export function App() {
               type="button"
               className="btn"
               autoFocus
-              onClick={() => setPendingDeleteCategory(null)}
+              onClick={() => {
+                setPendingDeleteCategory(null);
+                setDeleteCategoryError(null);
+              }}
             >
               Cancel
             </button>
@@ -1414,7 +1614,11 @@ export function App() {
         zenRailAutoHide={settings.zenRailAutoHide}
         onClose={() => setContextMenu(null)}
         onOpenBook={(book) => handleOpenBook(book)}
-        onEditBook={(book) => setEditingBook(book)}
+        onEditBook={(book) => {
+          setSettingsOpen(false);
+          setStatsOpen(false);
+          setEditingBook(book);
+        }}
         onSetBookStatus={(book, status) =>
           void handleQuickSetBookStatus(book, status)
         }
@@ -1456,8 +1660,16 @@ export function App() {
         onOpenImport={() => handleOpenImport()}
         onScanLibrary={() => void handleScanLibrary()}
         onOpenLibraryFolder={() => handleOpenFolder("library")}
-        onOpenStats={() => setStatsOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenStats={() => {
+          setSettingsOpen(false);
+          setEditingBook(null);
+          setStatsOpen(true);
+        }}
+        onOpenSettings={() => {
+          setStatsOpen(false);
+          setEditingBook(null);
+          setSettingsOpen(true);
+        }}
       />
 
       {/* In-window Reading Stats Overlay */}
@@ -1585,7 +1797,9 @@ export function App() {
                       </div>
                       {statsData.series.map((ser) => {
                         const pct = Math.min(100, Math.max(0, Math.round(ser.averageProgress)));
-                        const matched = seriesList.find((s) => s.id === ser.id);
+                        const matched =
+                          statsSeriesList.find((s) => s.id === ser.id) ??
+                          seriesList.find((s) => s.id === ser.id);
                         return (
                           <div key={ser.id} className="stats-row">
                             <div className="stats-row-head">
@@ -1596,6 +1810,8 @@ export function App() {
                                   onClick={() => {
                                     setStatsOpen(false);
                                     setSurface("menu");
+                                    setActiveShelfId(null);
+                                    setActiveCategory("all");
                                     setSelectedSeries(matched);
                                   }}
                                 >

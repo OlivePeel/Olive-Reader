@@ -14,6 +14,7 @@
   color: var(--ink-primary);
   overflow: hidden;
   border-radius: 0;
+  user-select: none;
 }
 
 .reflow-stage-area {
@@ -21,10 +22,14 @@
   min-width: 0;
   min-height: 0;
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: center;
-  padding: 20px 28px 18px;
+  padding: 0;
   overflow: hidden;
+}
+
+.reflow-stage-area.is-scroll {
+  padding: 20px 56px 18px;
 }
 
 /* Printed physical-book sheet container */
@@ -32,10 +37,12 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  width: 100%;
+  flex: 0 1 1180px;
+  min-width: 0;
   max-width: 1180px;
-  height: 100%;
+  height: calc(100% - 38px);
   min-height: 0;
+  margin: 20px 0 18px;
   background-color: var(--bg-page);
   background-image: var(--paper-grain);
   border: 1px solid var(--border-subtle);
@@ -45,11 +52,15 @@
 }
 
 .reflow-book-sheet.is-single {
+  flex-basis: 720px;
   max-width: 720px;
 }
 
 .reflow-book-sheet.is-scroll {
+  flex-basis: 780px;
   max-width: 780px;
+  height: 100%;
+  margin: 0;
 }
 
 /* Subtle center spine crease shadow for two-page open-book spreads */
@@ -84,7 +95,7 @@
   column-gap: 68px;
   align-items: center;
   height: 36px;
-  padding: 0 38px;
+  padding: 0 56px;
   border-bottom: 1px solid var(--border-subtle);
   font-size: 11px;
   letter-spacing: 0.08em;
@@ -113,6 +124,12 @@
   letter-spacing: 0.02em;
   color: var(--ink-secondary);
   justify-self: start;
+  transition: opacity 260ms ease-out;
+}
+
+.reflow-running-header.is-holding .reflow-page-num,
+.reflow-running-header.is-holding .reflow-running-chapter {
+  opacity: 0;
 }
 
 .reflow-page-num-right {
@@ -131,6 +148,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: opacity 260ms ease-out;
 }
 
 .reflow-canvas-slot {
@@ -138,7 +156,7 @@
   flex: 1;
   min-width: 0;
   min-height: 0;
-  margin: 20px 38px 26px;
+  margin: 20px 56px 26px;
   overflow: hidden;
 }
 
@@ -151,8 +169,31 @@
   width: 100%;
   height: 100%;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
+}
+
+.reflow-paginated-wrap.is-holding,
+.reflow-scroll-canvas.is-holding {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.reflow-paginated-wrap.is-revealed,
+.reflow-scroll-canvas.is-revealed {
+  visibility: visible;
+  opacity: 1;
+  animation: reflow-page-fade-in 260ms ease-out both;
+}
+
+@keyframes reflow-page-fade-in {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
 }
 
 .reflow-viewport {
@@ -167,22 +208,39 @@
   transition: transform 160ms ease-out;
 }
 
+.reflow-columns.is-instant {
+  transition: none;
+}
+
 .reflow-edge-turn {
   position: absolute;
-  top: 0;
+  top: 36px;
   bottom: 0;
-  width: 44px;
+  width: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   padding: 0;
   border: 0;
   background: transparent;
+  color: var(--ink-secondary);
   z-index: 4;
   cursor: pointer;
-  transition: background-color 120ms ease;
+  border-radius: 0;
+  outline: none;
+}
+
+.reflow-edge-turn svg {
+  opacity: 0;
+  transition: opacity 160ms ease;
 }
 
 .reflow-edge-turn:hover:not(:disabled) {
-  background-color: var(--bg-hover);
-  opacity: 0.35;
+  background: transparent;
+}
+
+.reflow-edge-turn:hover:not(:disabled) svg {
+  opacity: 0.78;
 }
 
 .reflow-edge-turn:disabled {
@@ -190,11 +248,75 @@
 }
 
 .reflow-edge-turn-left {
-  left: -38px;
+  left: 0;
 }
 
 .reflow-edge-turn-right {
-  right: -38px;
+  right: 0;
+}
+
+.reflow-outer-turn {
+  position: relative;
+  overflow: hidden;
+  flex: 1 0 56px;
+  min-width: 56px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  border-radius: 0;
+  outline: none;
+  z-index: 1;
+}
+
+.reflow-outer-turn::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 200ms ease;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    black 8%,
+    black 92%,
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    black 8%,
+    black 92%,
+    transparent 100%
+  );
+}
+
+.reflow-outer-turn-left::before {
+  background: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--bg-hover) 46%, transparent) 0%,
+    color-mix(in srgb, var(--bg-hover) 18%, transparent) 48%,
+    transparent 100%
+  );
+}
+
+.reflow-outer-turn-right::before {
+  background: linear-gradient(
+    to left,
+    color-mix(in srgb, var(--bg-hover) 46%, transparent) 0%,
+    color-mix(in srgb, var(--bg-hover) 18%, transparent) 48%,
+    transparent 100%
+  );
+}
+
+.reflow-outer-turn:hover:not(:disabled)::before {
+  opacity: 1;
+}
+
+.reflow-outer-turn:disabled {
+  cursor: default;
 }
 
 /* Continuous scroll mode canvas */
@@ -212,6 +334,66 @@
 }
 
 /* Loading & error states */
+.reflow-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  background-color: var(--bg-page);
+  background-image: var(--paper-grain);
+  color: var(--ink-secondary);
+  font-size: 13px;
+  letter-spacing: 0.02em;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  border-radius: 0;
+}
+
+.reflow-loading-overlay.is-hidden {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 240ms ease-out, visibility 0s linear 240ms;
+}
+
+.reflow-loading-overlay.is-hidden .reflow-loading-bar-fill {
+  animation: none;
+}
+
+.reflow-loading-bar {
+  position: relative;
+  width: 168px;
+  height: 2px;
+  background-color: var(--bg-active);
+  overflow: hidden;
+  border-radius: 0;
+}
+
+.reflow-loading-bar-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 42%;
+  background-color: var(--accent);
+  border-radius: 0;
+  animation: reflow-loading-sweep 1150ms ease-in-out infinite;
+}
+
+@keyframes reflow-loading-sweep {
+  0% {
+    left: -42%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+
 .reflow-state-message {
   display: flex;
   flex-direction: column;
@@ -242,6 +424,7 @@
   overflow-wrap: break-word;
   word-wrap: break-word;
   text-rendering: optimizeLegibility;
+  user-select: text;
 }
 
 .reflow-prose h1,
@@ -452,7 +635,7 @@
 
 /* Search highlight marks */
 .reflow-prose mark.olive-search-mark {
-  background-color: var(--accent-soft);
+  background-color: var(--selection-bg);
   color: var(--ink-primary);
   border-bottom: 2px solid var(--accent);
   padding: 0 1px;
@@ -465,7 +648,7 @@
 
 .reflow-footnote-popup {
   position: fixed;
-  z-index: 36;
+  z-index: 22;
   width: min(340px, calc(100vw - 32px));
   max-height: 280px;
   display: flex;
@@ -526,6 +709,7 @@
   font-size: 14px;
   line-height: 1.55;
   color: var(--ink-primary);
+  user-select: text;
 }
 
 .reflow-footnote-body p {
@@ -542,13 +726,15 @@
 
 .reflow-progress-hit {
   position: relative;
-  width: 100%;
+  margin-left: var(--reader-rail-offset, 48px);
+  width: calc(100% - var(--reader-rail-offset, 48px));
   height: 16px;
   display: flex;
   align-items: flex-end;
   flex-shrink: 0;
   user-select: none;
   touch-action: none;
+  transition: margin-left 160ms ease, width 160ms ease;
 }
 
 .reflow-progress-hit.is-scrubbable {
@@ -635,17 +821,35 @@
 
 /* Responsive compactness for narrow windows */
 @media (max-width: 900px) {
-  .reflow-stage-area {
-    padding: 12px 14px 12px;
+  .reflow-stage-area.is-scroll {
+    padding: 12px 54px 12px;
+  }
+
+  .reflow-book-sheet {
+    margin: 12px 0;
+    height: calc(100% - 24px);
+  }
+
+  .reflow-book-sheet.is-scroll {
+    margin: 0;
+    height: 100%;
+  }
+
+  .reflow-outer-turn {
+    flex-basis: 54px;
+    min-width: 54px;
   }
 
   .reflow-running-header {
-    padding: 0 18px;
-    grid-template-columns: 1fr;
+    padding: 0 28px;
   }
 
   .reflow-canvas-slot {
-    margin: 14px 18px 18px;
+    margin: 14px 28px 18px;
+  }
+
+  .reflow-edge-turn {
+    width: 18px;
   }
 
   .reflow-scroll-canvas {

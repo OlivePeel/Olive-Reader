@@ -1183,8 +1183,10 @@ fn read_zip_entry_normalized(
         return Ok(out);
     }
 
-    // Fallback: match after normalizing Windows backslashes or leading `./` inside zip headers.
+    // Fallback: match after normalizing Windows backslashes or leading `./` inside zip headers
+    // (with case-insensitive fallback for mismatched XHTML/ZIP casing).
     let mut matched_index: Option<usize> = None;
+    let mut case_insensitive_index: Option<usize> = None;
     for idx in 0..archive.len() {
         if let Ok(entry) = archive.by_index(idx) {
             if !entry.is_dir() {
@@ -1193,12 +1195,17 @@ fn read_zip_entry_normalized(
                         matched_index = Some(idx);
                         break;
                     }
+                    if case_insensitive_index.is_none()
+                        && normalized.eq_ignore_ascii_case(clean_entry_path)
+                    {
+                        case_insensitive_index = Some(idx);
+                    }
                 }
             }
         }
     }
 
-    let Some(idx) = matched_index else {
+    let Some(idx) = matched_index.or(case_insensitive_index) else {
         return Err(FormatError::ResourceNotFound(clean_entry_path.to_string()));
     };
 
@@ -1319,12 +1326,16 @@ fn read_cb7_entry_by_normalized_path(
 }
 
 fn read_folder_entry(folder_path: &Path, clean_entry_path: &str) -> Result<Vec<u8>, FormatError> {
+    if !is_supported_image_path(clean_entry_path) {
+        return Err(FormatError::ResourceNotFound(clean_entry_path.to_string()));
+    }
+
     let mut candidate = folder_path.to_path_buf();
     for segment in clean_entry_path.split('/') {
         candidate.push(segment);
     }
 
-    // Strict containment check: verify no component escapes the chapter folder.
+    // Strict syntactic + canonical containment check so symlinks cannot escape the folder.
     let rel = candidate
         .strip_prefix(folder_path)
         .map_err(|_| FormatError::ResourceNotFound(clean_entry_path.to_string()))?;
@@ -1334,11 +1345,16 @@ fn read_folder_entry(folder_path: &Path, clean_entry_path: &str) -> Result<Vec<u
         }
     }
 
-    if !candidate.is_file() {
+    let canon_folder = fs::canonicalize(folder_path)
+        .map_err(|_| FormatError::ResourceNotFound(clean_entry_path.to_string()))?;
+    let canon_candidate = fs::canonicalize(&candidate)
+        .map_err(|_| FormatError::ResourceNotFound(clean_entry_path.to_string()))?;
+
+    if !canon_candidate.starts_with(&canon_folder) || !canon_candidate.is_file() {
         return Err(FormatError::ResourceNotFound(clean_entry_path.to_string()));
     }
 
-    Ok(fs::read(candidate)?)
+    Ok(fs::read(canon_candidate)?)
 }
 
 fn read_cbr_entry_direct(archive_path: &Path, clean_entry_path: &str) -> Result<Vec<u8>, FormatError> {
@@ -1425,10 +1441,10 @@ fn list_cbr_entries(
 
     match tool {
         CbrCliTool::Unrar => {
-            cmd.arg("lb").arg(archive_path);
+            cmd.arg("lb").arg("-p-").arg("--").arg(archive_path);
         }
         CbrCliTool::SevenZip => {
-            cmd.arg("l").arg("-slt").arg(archive_path);
+            cmd.arg("l").arg("-slt").arg("-p").arg("-y").arg("--").arg(archive_path);
         }
     }
 
@@ -1500,6 +1516,10 @@ fn extract_cbr_entry_to_memory(
     archive_path: &Path,
     raw_entry_name: &str,
 ) -> Result<Vec<u8>, FormatError> {
+    if raw_entry_name.starts_with('@') {
+        return Err(FormatError::ResourceNotFound(raw_entry_name.to_string()));
+    }
+
     let mut cmd = Command::new(executable);
     configure_hidden_command(&mut cmd);
 
@@ -1508,6 +1528,8 @@ fn extract_cbr_entry_to_memory(
             cmd.arg("p")
                 .arg("-inul")
                 .arg("-idq")
+                .arg("-p-")
+                .arg("--")
                 .arg(archive_path)
                 .arg(raw_entry_name);
         }
@@ -1515,6 +1537,9 @@ fn extract_cbr_entry_to_memory(
             cmd.arg("x")
                 .arg("-so")
                 .arg("-bd")
+                .arg("-p")
+                .arg("-y")
+                .arg("--")
                 .arg(archive_path)
                 .arg(raw_entry_name);
         }

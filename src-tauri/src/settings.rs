@@ -28,7 +28,6 @@ pub struct AppSettings {
     pub font_size: f32,
     pub line_height: f32,
     pub zen_rail_auto_hide: bool,
-    pub online_dictionary_enabled: bool,
     pub shortcuts: BTreeMap<String, String>,
 }
 
@@ -56,7 +55,6 @@ impl Default for AppSettings {
             font_size: 18.0,
             line_height: 1.65,
             zen_rail_auto_hide: false,
-            online_dictionary_enabled: false,
             shortcuts,
         }
     }
@@ -130,16 +128,17 @@ impl AppSettings {
             source,
         })?;
 
-        // On Windows, `rename` replaces an existing destination only if removed first
-        // on older filesystems; handle cleanly while keeping data in the same folder.
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        // Prefer direct atomic rename (std::fs::rename replaces existing files on modern Windows);
+        // only fall back to remove+rename if direct rename fails.
+        if fs::rename(&tmp_path, path).is_err() {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+            fs::rename(&tmp_path, path).map_err(|source| SettingsError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
         }
-
-        fs::rename(&tmp_path, path).map_err(|source| SettingsError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
 
         Ok(clean)
     }
@@ -159,7 +158,6 @@ mod tests {
         settings.library_card_size = "large".to_string();
         settings.font_size = 99.0; // should clamp to 32.0
         settings.line_height = 0.5; // should clamp to 1.2
-        settings.online_dictionary_enabled = true;
 
         let saved = settings.save_atomic(&path).expect("save_atomic");
         assert_eq!(saved.library_card_size, "large");

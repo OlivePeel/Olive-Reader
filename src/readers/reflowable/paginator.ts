@@ -7,6 +7,8 @@ export const SINGLE_COLUMN_GAP_PX = 48;
 export interface BookAnchor {
   chapterIndex: number;
   charOffset: number;
+  spreadIndex?: number;
+  totalSpreads?: number;
 }
 
 export interface SpreadMetrics {
@@ -21,19 +23,34 @@ export interface SpreadMetrics {
   spreadStridePx: number;
 }
 
-const ANCHOR_PATTERN = /^ch:(\d+)(?::off:(\d+))?$/;
+const ANCHOR_PATTERN = /^ch:(\d+)(?::off:(\d+))?(?::sp:(\d+):(\d+))?$/;
 
 /**
- * Format a stable position anchor (`ch:{idx}:off:{charOffset}`).
+ * Format a stable position anchor (`ch:{idx}:off:{charOffset}` or
+ * `ch:{idx}:off:{charOffset}:sp:{spreadIndex}:{totalSpreads}`).
  */
-export function formatAnchor(chapterIndex: number, charOffset: number): string {
+export function formatAnchor(
+  chapterIndex: number,
+  charOffset: number,
+  spreadHint?: { spreadIndex: number; totalSpreads: number }
+): string {
   const safeChapter = Math.max(0, Math.floor(chapterIndex));
   const safeOffset = Math.max(0, Math.floor(charOffset));
+  if (
+    spreadHint &&
+    Number.isFinite(spreadHint.spreadIndex) &&
+    Number.isFinite(spreadHint.totalSpreads) &&
+    Math.floor(spreadHint.totalSpreads) >= 1
+  ) {
+    const safeTotal = Math.floor(spreadHint.totalSpreads);
+    const safeSpread = Math.min(Math.max(0, Math.floor(spreadHint.spreadIndex)), safeTotal - 1);
+    return `ch:${safeChapter}:off:${safeOffset}:sp:${safeSpread}:${safeTotal}`;
+  }
   return `ch:${safeChapter}:off:${safeOffset}`;
 }
 
 /**
- * Parse a persisted anchor string (`ch:{idx}:off:{charOffset}` or `ch:{idx}`).
+ * Parse a persisted anchor string (`ch:{idx}:off:{charOffset}`, optionally with `:sp:{spreadIndex}:{totalSpreads}`).
  */
 export function parseAnchor(anchor: string | null | undefined): BookAnchor | null {
   if (!anchor) return null;
@@ -44,10 +61,24 @@ export function parseAnchor(anchor: string | null | undefined): BookAnchor | nul
   if (!Number.isFinite(chapterIndex) || !Number.isFinite(charOffset)) {
     return null;
   }
-  return {
+  const result: BookAnchor = {
     chapterIndex: Math.max(0, chapterIndex),
     charOffset: Math.max(0, charOffset),
   };
+  if (match[3] !== undefined && match[4] !== undefined) {
+    const spreadIndex = Number.parseInt(match[3], 10);
+    const totalSpreads = Number.parseInt(match[4], 10);
+    if (
+      Number.isFinite(spreadIndex) &&
+      Number.isFinite(totalSpreads) &&
+      totalSpreads >= 1 &&
+      spreadIndex >= 0
+    ) {
+      result.spreadIndex = Math.min(spreadIndex, totalSpreads - 1);
+      result.totalSpreads = totalSpreads;
+    }
+  }
+  return result;
 }
 
 /**
@@ -146,6 +177,57 @@ export function calculateTotalColumns(
 }
 
 /**
+ * Measure total rendered CSS columns on a live DOM multi-column container.
+ * In 2-column spread mode, `colEl.scrollWidth` always fills the viewport width
+ * even for 1-column chapters (covers, illustrations, short notes), so inspect
+ * actual rendered bounding rects before reporting 2 columns.
+ */
+export function measureRenderedColumns(
+  colEl: HTMLElement,
+  metrics: SpreadMetrics
+): number {
+  if (metrics.effectiveLayout === "scroll") {
+    return 1;
+  }
+  const scrollW = colEl.scrollWidth;
+  if (metrics.columnsPerSpread === 2 && scrollW <= metrics.viewportWidthPx + 4) {
+    const colRect = colEl.getBoundingClientRect();
+    const threshold = metrics.columnWidthPx + 4;
+    if (typeof document !== "undefined") {
+      const range = document.createRange();
+      const children = colEl.children;
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        const rects = child.getClientRects();
+        for (let j = 0; j < rects.length; j += 1) {
+          const r = rects[j];
+          if ((r.width > 0 || r.height > 0) && r.right - colRect.left > threshold) {
+            return 2;
+          }
+        }
+      }
+      const walker = document.createTreeWalker(colEl, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode() as Text | null;
+      while (node) {
+        if (node.textContent && node.textContent.trim().length > 0) {
+          range.selectNodeContents(node);
+          const rects = range.getClientRects();
+          for (let j = 0; j < rects.length; j += 1) {
+            const r = rects[j];
+            if ((r.width > 0 || r.height > 0) && r.right - colRect.left > threshold) {
+              return 2;
+            }
+          }
+        }
+        node = walker.nextNode() as Text | null;
+      }
+    }
+    return 1;
+  }
+  return calculateTotalColumns(scrollW, metrics);
+}
+
+/**
  * Compute total navigable spreads for a chapter in paginated mode.
  */
 export function calculateTotalSpreads(
@@ -171,24 +253,6 @@ export function calculateSpreadTranslateX(
     return 0;
   }
   return -Math.max(0, Math.floor(spreadIndex)) * metrics.spreadStridePx;
-}
-
-/**
- * Estimate overall book completion percentage across chapters and spreads.
- */
-export function calculateBookProgressPercent(
-  chapterIndex: number,
-  chapterCount: number,
-  spreadIndex: number,
-  totalSpreads: number
-): number {
-  if (chapterCount <= 0) return 0;
-  const safeChapter = Math.min(Math.max(0, chapterIndex), chapterCount - 1);
-  const safeTotalSpreads = Math.max(1, totalSpreads);
-  const safeSpread = Math.min(Math.max(0, spreadIndex), safeTotalSpreads - 1);
-  const chapterFraction = (safeSpread + 1) / safeTotalSpreads;
-  const overall = ((safeChapter + chapterFraction) / chapterCount) * 100;
-  return Math.round(Math.min(100, Math.max(0, overall)) * 10) / 10;
 }
 
 /**
@@ -430,60 +494,68 @@ export function estimateCharOffsetForSpread(
   return Math.floor((clampedSpread / totalSpreads) * totalChars);
 }
 
-/**
- * Compute normalized character offset (matching backend `strip_html_to_plain_text`
- * whitespace normalization) from a DOM node + offset inside `root`.
- */
-export function findDomCharOffset(
-  root: HTMLElement,
-  targetNode: Node,
-  targetOffset: number
-): number {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  let total = 0;
-  let prevWasSpace = true;
-
-  const appendCount = (text: string): void => {
-    for (let i = 0; i < text.length; i += 1) {
-      const isSpace = /\s/.test(text[i]);
-      if (isSpace) {
-        if (!prevWasSpace) {
-          total += 1;
-          prevWasSpace = true;
-        }
-      } else {
-        total += 1;
-        prevWasSpace = false;
+function advanceNormalizedCharCount(
+  text: string,
+  startCount: number,
+  startPrevWasSpace: boolean,
+  endIndex?: number
+): { count: number; prevWasSpace: boolean } {
+  const limit = endIndex === undefined ? text.length : Math.min(text.length, Math.max(0, endIndex));
+  let count = startCount;
+  let prevWasSpace = startPrevWasSpace;
+  for (let i = 0; i < limit; i += 1) {
+    const isSpace = /\s/.test(text[i]);
+    if (isSpace) {
+      if (!prevWasSpace) {
+        count += 1;
+        prevWasSpace = true;
       }
+    } else {
+      count += 1;
+      prevWasSpace = false;
     }
-  };
-
-  let current: Node | null = walker.nextNode();
-  while (current) {
-    if (current === targetNode) {
-      const slice = (current.textContent ?? "").slice(0, Math.max(0, targetOffset));
-      appendCount(slice);
-      return total;
-    }
-
-    // Handle cases where targetNode is an Element containing text nodes.
-    if (
-      targetNode.nodeType === Node.ELEMENT_NODE &&
-      current.compareDocumentPosition(targetNode) & Node.DOCUMENT_POSITION_PRECEDING
-    ) {
-      return total;
-    }
-
-    appendCount(current.textContent ?? "");
-    current = walker.nextNode();
   }
+  return { count, prevWasSpace };
+}
 
-  return total;
+const BLOCK_BOUNDARY_TAGS = new Set([
+  "p",
+  "div",
+  "li",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "blockquote",
+  "pre",
+  "tr",
+  "dt",
+  "dd",
+  "section",
+  "article",
+  "aside",
+  "header",
+  "footer",
+  "figure",
+  "figcaption",
+]);
+
+function getNearestBlockAncestor(node: Node, root: HTMLElement): Element {
+  let el: Element | null = node.parentElement;
+  while (el && el !== root) {
+    if (BLOCK_BOUNDARY_TAGS.has(el.tagName.toLowerCase())) {
+      return el;
+    }
+    el = el.parentElement;
+  }
+  return root;
 }
 
 /**
  * Resolve a normalized character offset back to the corresponding DOM `Text`
- * node and offset inside `root`.
+ * node and offset inside `root` (matching backend block-separator whitespace).
  */
 export function findNodeForCharOffset(
   root: HTMLElement,
@@ -493,10 +565,21 @@ export function findNodeForCharOffset(
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   let normalizedCount = 0;
   let prevWasSpace = true;
+  let prevBlock: Element | null = null;
   let lastTextNode: Text | null = null;
 
   let current = walker.nextNode() as Text | null;
   while (current) {
+    const block = getNearestBlockAncestor(current, root);
+    if (prevBlock !== null && block !== prevBlock && !prevWasSpace) {
+      if (normalizedCount >= target) {
+        return { node: current, offset: 0 };
+      }
+      normalizedCount += 1;
+      prevWasSpace = true;
+    }
+    prevBlock = block;
+
     lastTextNode = current;
     const raw = current.textContent ?? "";
     for (let i = 0; i < raw.length; i += 1) {
@@ -527,6 +610,70 @@ export function findNodeForCharOffset(
 }
 
 /**
+ * Create a non-collapsed 1-character `Range` at the first visible non-whitespace
+ * character at or after `charOffset` so Chromium/WebView2 reports exact column
+ * geometry instead of a collapsed boundary rect.
+ */
+export function createCharRangeForOffset(
+  root: HTMLElement,
+  charOffset: number
+): Range | null {
+  const located = findNodeForCharOffset(root, charOffset);
+  if (!located) return null;
+
+  const startRaw = located.node.textContent ?? "";
+  for (let i = Math.max(0, located.offset); i < startRaw.length; i += 1) {
+    if (!/\s/.test(startRaw[i])) {
+      const range = document.createRange();
+      range.setStart(located.node, i);
+      range.setEnd(located.node, i + 1);
+      return range;
+    }
+  }
+
+  // Advance into subsequent text nodes to find the next visible glyph.
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let pastStart = false;
+  let current = walker.nextNode() as Text | null;
+  while (current) {
+    if (pastStart) {
+      const raw = current.textContent ?? "";
+      for (let i = 0; i < raw.length; i += 1) {
+        if (!/\s/.test(raw[i])) {
+          const range = document.createRange();
+          range.setStart(current, i);
+          range.setEnd(current, i + 1);
+          return range;
+        }
+      }
+    } else if (current === located.node) {
+      pastStart = true;
+    }
+    current = walker.nextNode() as Text | null;
+  }
+
+  const fallback = document.createRange();
+  fallback.setStart(located.node, Math.min(located.offset, startRaw.length));
+  fallback.collapse(true);
+  return fallback;
+}
+
+function getFirstVisibleRect(target: Element | Range): DOMRect | null {
+  const rects = target.getClientRects();
+  for (let i = 0; i < rects.length; i += 1) {
+    const r = rects[i];
+    if (r.width > 0 || r.height > 0) {
+      return r;
+    }
+  }
+  const bounding = target.getBoundingClientRect();
+  if (bounding.width === 0 && bounding.height === 0 && bounding.left === 0) {
+    return null;
+  }
+  return bounding;
+}
+
+/**
  * Determine which zero-based spread contains a given DOM element or `Range`
  * inside a CSS multi-column container. Works regardless of current `translateX`.
  */
@@ -541,8 +688,8 @@ export function measureTargetSpreadIndex(
   }
 
   const columnsRect = columnsEl.getBoundingClientRect();
-  const targetRect = target.getBoundingClientRect();
-  if (targetRect.width === 0 && targetRect.height === 0 && targetRect.left === 0) {
+  const targetRect = getFirstVisibleRect(target);
+  if (!targetRect) {
     return 0;
   }
 
@@ -553,4 +700,135 @@ export function measureTargetSpreadIndex(
   const colIndex = Math.max(0, Math.floor((relLeft + 2) / colUnit));
   const spreadIndex = Math.floor(colIndex / metrics.columnsPerSpread);
   return Math.min(Math.max(0, spreadIndex), totalSpreads - 1);
+}
+
+/**
+ * Resolve the spread containing `charOffset` using a non-collapsed visible
+ * character range when available.
+ */
+export function measureCharOffsetSpreadIndex(
+  columnsEl: HTMLElement,
+  charOffset: number,
+  metrics: SpreadMetrics,
+  totalSpreads: number
+): number | null {
+  const range = createCharRangeForOffset(columnsEl, charOffset);
+  if (!range) return null;
+  return measureTargetSpreadIndex(columnsEl, range, metrics, totalSpreads);
+}
+
+/**
+ * Find the normalized character offset of the first visible character rendered
+ * on `spreadIndex` inside a CSS multi-column container. Returns `null` when
+ * the spread holds no text (e.g. an illustration-only spread) or in scroll mode.
+ */
+export function findFirstCharOffsetForSpread(
+  columnsEl: HTMLElement,
+  spreadIndex: number,
+  metrics: SpreadMetrics
+): number | null {
+  if (metrics.effectiveLayout === "scroll") {
+    return null;
+  }
+  const safeSpread = Math.max(0, Math.floor(spreadIndex));
+  if (safeSpread === 0) {
+    return 0;
+  }
+
+  const colUnit = metrics.columnWidthPx + metrics.columnGapPx;
+  if (colUnit <= 0) return null;
+
+  const columnsRect = columnsEl.getBoundingClientRect();
+  const targetLeftCol = safeSpread * metrics.columnsPerSpread;
+  const targetEndCol = targetLeftCol + metrics.columnsPerSpread;
+  const spreadLeftPx = safeSpread * metrics.spreadStridePx;
+
+  const walker = document.createTreeWalker(columnsEl, NodeFilter.SHOW_TEXT);
+  const probeRange = document.createRange();
+  let normalizedCount = 0;
+  let prevWasSpace = true;
+  let prevBlock: Element | null = null;
+
+  let current = walker.nextNode() as Text | null;
+  while (current) {
+    const block = getNearestBlockAncestor(current, columnsEl);
+    if (prevBlock !== null && block !== prevBlock && !prevWasSpace) {
+      normalizedCount += 1;
+      prevWasSpace = true;
+    }
+    prevBlock = block;
+
+    const raw = current.textContent ?? "";
+    const nodeStartCount = normalizedCount;
+    const nodeStartPrevSpace = prevWasSpace;
+
+    if (raw.trim().length > 0) {
+      probeRange.setStart(current, 0);
+      probeRange.setEnd(current, raw.length);
+      const nodeRects = probeRange.getClientRects();
+      let maxRight = -Infinity;
+      for (let i = 0; i < nodeRects.length; i += 1) {
+        const right = nodeRects[i].right - columnsRect.left;
+        if (right > maxRight) {
+          maxRight = right;
+        }
+      }
+
+      if (maxRight > spreadLeftPx + 1) {
+        let lo = 0;
+        let hi = raw.length - 1;
+        let bestIdx = -1;
+        let bestCol = Infinity;
+
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          let probe = mid;
+          while (probe <= hi && /\s/.test(raw[probe])) {
+            probe += 1;
+          }
+          if (probe > hi) {
+            hi = mid - 1;
+            continue;
+          }
+
+          probeRange.setStart(current, probe);
+          probeRange.setEnd(current, probe + 1);
+          const charRect = getFirstVisibleRect(probeRange);
+          if (!charRect) {
+            lo = probe + 1;
+            continue;
+          }
+
+          const relLeft = charRect.left - columnsRect.left;
+          const probeCol = Math.max(0, Math.floor((relLeft + 2) / colUnit));
+          if (probeCol >= targetLeftCol) {
+            bestIdx = probe;
+            bestCol = probeCol;
+            hi = mid - 1;
+          } else {
+            lo = probe + 1;
+          }
+        }
+
+        if (bestIdx >= 0) {
+          if (bestCol < targetEndCol) {
+            return advanceNormalizedCharCount(
+              raw,
+              nodeStartCount,
+              nodeStartPrevSpace,
+              bestIdx
+            ).count;
+          }
+          return null;
+        }
+      }
+    }
+
+    const next = advanceNormalizedCharCount(raw, nodeStartCount, nodeStartPrevSpace);
+    normalizedCount = next.count;
+    prevWasSpace = next.prevWasSpace;
+    current = walker.nextNode() as Text | null;
+  }
+
+  return null;
 }

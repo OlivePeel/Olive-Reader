@@ -12,9 +12,6 @@
   --font-serif: "Literata", Georgia, Cambria, "Times New Roman", serif;
   --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
 
-  /* Strict printed straight corners everywhere */
-  --radius-none: 0px;
-
   /* Default: Parchment & Olive (light) */
   --bg-desk: #ede5d5;
   --bg-rail: #e7decb;
@@ -32,6 +29,7 @@
   --accent-hover: #3f502f;
   --accent-soft: #dae0ce;
   --accent-ink: #ffffff;
+  --selection-bg: #bfd49b;
 
   --border-subtle: #cfc4b0;
   --border-strong: #8a7f6d;
@@ -69,13 +67,14 @@
   --bg-backdrop: rgba(43, 33, 24, 0.4);
 
   --ink-primary: #2b2118;
-  --ink-secondary: #584735;
+  --ink-secondary: #4e3e2d;
   --ink-inverse: #e9dbc0;
 
   --accent: #55592f;
   --accent-hover: #444724;
   --accent-soft: #d5d6b7;
   --accent-ink: #ffffff;
+  --selection-bg: #bec785;
 
   --border-subtle: #c2b091;
   --border-strong: #806e52;
@@ -113,6 +112,7 @@
   --accent-hover: #b0c496;
   --accent-soft: #2e3425;
   --accent-ink: #171b12;
+  --selection-bg: #4d6338;
 
   --border-subtle: #473e35;
   --border-strong: #7b6d5d;
@@ -157,6 +157,7 @@
   --accent-hover: #abc392;
   --accent-soft: #262e20;
   --accent-ink: #12160f;
+  --selection-bg: #435c32;
 
   --border-subtle: #3a3e38;
   --border-strong: #6d7369;
@@ -240,7 +241,7 @@ textarea:focus-visible,
 }
 
 ::selection {
-  background-color: var(--accent-soft);
+  background-color: var(--selection-bg);
   color: var(--ink-primary);
 }
 
@@ -268,7 +269,8 @@ textarea:focus-visible,
 
 /* Forced Colors Mode accessibility safety */
 @media (forced-colors: active) {
-  :root {
+  :root,
+  :root[data-theme] {
     --border-subtle: CanvasText;
     --border-strong: CanvasText;
     --focus-ring: Highlight;
@@ -289,8 +291,38 @@ textarea:focus-visible,
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
     scroll-behavior: auto !important;
+  }
+
+  .reflow-paginated-wrap.is-revealed,
+  .reflow-scroll-canvas.is-revealed {
+    animation-duration: 260ms !important;
+  }
+
+  .reflow-loading-overlay.is-hidden {
+    transition-duration: 240ms, 0s !important;
+    transition-delay: 0s, 240ms !important;
+  }
+
+  .reflow-loading-bar-fill {
+    animation-duration: 1150ms !important;
+    animation-iteration-count: infinite !important;
+  }
+
+  .reflow-page-num,
+  .reflow-running-chapter {
+    transition-duration: 260ms !important;
+  }
+
+  .reflow-outer-turn::before {
+    transition-duration: 200ms !important;
+  }
+
+  .reflow-edge-turn svg {
+    transition-duration: 160ms !important;
   }
 }

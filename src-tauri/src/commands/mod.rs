@@ -1,6 +1,5 @@
 pub mod annotations;
 pub mod book;
-pub mod dictionary;
 pub mod library_manage;
 pub mod manga;
 
@@ -39,13 +38,15 @@ pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
 
 #[tauri::command]
 pub fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
+    let mut guard = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?;
     let saved = settings
         .save_atomic(&state.paths.settings_path)
         .map_err(|e| e.to_string())?;
-
-    if let Ok(mut guard) = state.settings.lock() {
-        *guard = saved.clone();
-    }
+    *guard = saved.clone();
+    drop(guard);
 
     logging::info(&format!("Saved settings (theme={})", saved.theme));
     Ok(saved)
@@ -93,7 +94,6 @@ pub fn open_portable_folder(state: State<'_, AppState>, target: String) -> Resul
         "books_category" => state.paths.library_dir.join("Books"),
         "data" => state.paths.data_dir.clone(),
         "fonts" => state.paths.fonts_dir.clone(),
-        "dictionaries" => state.paths.dictionaries_dir.clone(),
         "exports" => state.paths.data_dir.join("exports"),
         "logs" => state.paths.logs_dir.clone(),
         other => return Err(format!("disallowed folder target: {other}")),

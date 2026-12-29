@@ -1,6 +1,6 @@
 use crate::formats::epub::EpubProvider;
 use crate::formats::text::TextProvider;
-use crate::formats::{DocumentProvider, FormatError};
+use crate::formats::FormatError;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -181,61 +181,6 @@ pub fn search_text(
         })
         .collect();
     search_chapters(&searchable, query, max_results)
-}
-
-/// Generic search across any reflowable `DocumentProvider`.
-pub fn search_provider(
-    provider: &dyn DocumentProvider,
-    query: &str,
-    max_results: usize,
-) -> Result<Vec<BookSearchHit>, FormatError> {
-    let trimmed_query = collapse_whitespace(query);
-    if trimmed_query.is_empty() || max_results == 0 {
-        return Ok(Vec::new());
-    }
-
-    let query_lower = trimmed_query.to_lowercase();
-    let query_char_len = trimmed_query.chars().count();
-    let pages = provider.pages()?;
-    let toc = provider.table_of_contents().unwrap_or_default();
-    let mut hits = Vec::new();
-
-    for page in &pages {
-        if hits.len() >= max_results {
-            break;
-        }
-        let Ok(resource) = provider.read_resource(&page.resource_path) else {
-            continue;
-        };
-        let html = String::from_utf8_lossy(&resource.bytes);
-        let plain = strip_html_to_plain_text(&html);
-        if plain.is_empty() {
-            continue;
-        }
-        let chapter_title = toc
-            .iter()
-            .find(|t| {
-                t.href
-                    .split('#')
-                    .next()
-                    .unwrap_or("")
-                    .eq_ignore_ascii_case(&page.resource_path)
-            })
-            .map(|t| t.label.clone())
-            .unwrap_or_else(|| format!("Chapter {}", page.index + 1));
-
-        search_plain_chapter(
-            page.index as usize,
-            &chapter_title,
-            &plain,
-            &query_lower,
-            query_char_len,
-            max_results,
-            &mut hits,
-        );
-    }
-
-    Ok(hits)
 }
 
 fn search_plain_chapter(

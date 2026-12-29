@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   Bookmark,
   Check,
@@ -74,11 +74,6 @@ const EVERYDAY_FOLDERS: ReadonlyArray<FolderCardEntry> = [
     target: "fonts",
   },
   {
-    label: "Offline Dictionaries",
-    description: "Add extra dictionary files for offline word lookups.",
-    target: "dictionaries",
-  },
-  {
     label: "Entire App Folder (Backup)",
     description:
       "Copy this folder to back up or move your whole library and reading progress.",
@@ -88,8 +83,8 @@ const EVERYDAY_FOLDERS: ReadonlyArray<FolderCardEntry> = [
 
 const ADVANCED_FOLDERS: ReadonlyArray<FolderCardEntry> = [
   {
-    label: "Saved Notes & Exports",
-    description: "Highlights and bookmarks you have exported.",
+    label: "Exported Bookmarks",
+    description: "Bookmarks you have exported.",
     target: "exports",
   },
   {
@@ -134,15 +129,26 @@ export function SettingsDrawer({
   const [copiedPath, setCopiedPath] = useState(false);
   const [newShelfName, setNewShelfName] = useState("");
   const [creatingShelf, setCreatingShelf] = useState(false);
+  const [shelfError, setShelfError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (sourceCategorySlug === CREATE_NEW_FOLDER_SENTINEL) return;
+    if (categories.length > 0 && !categories.some((c) => c.slug === sourceCategorySlug)) {
+      setSourceCategorySlug(categories[0].slug);
+    }
+  }, [categories, sourceCategorySlug]);
 
   const handleAddShelfSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const clean = newShelfName.trim();
     if (!clean || creatingShelf) return;
     setCreatingShelf(true);
+    setShelfError(null);
     try {
       await onCreateShelf(clean);
       setNewShelfName("");
+    } catch (err) {
+      setShelfError(err instanceof Error ? err.message : String(err));
     } finally {
       setCreatingShelf(false);
     }
@@ -172,7 +178,7 @@ export function SettingsDrawer({
   };
 
   const handleAddSource = async () => {
-    const trimmed = sourcePath.trim();
+    const trimmed = sourcePath.trim().replace(/^["']+|["']+$/g, "").trim();
     if (!trimmed) {
       setSourceError("Choose or enter an existing folder path first.");
       return;
@@ -196,6 +202,7 @@ export function SettingsDrawer({
         }
         const createdCat = await createCustomCategory(cleanName, null);
         effectiveSlug = createdCat.slug;
+        setSourceCategorySlug(createdCat.slug);
         onCategoryCreated();
       }
 
@@ -585,7 +592,7 @@ export function SettingsDrawer({
 
             <form
               onSubmit={(e) => void handleAddShelfSubmit(e)}
-              style={{ display: "flex", gap: 6, marginBottom: 10 }}
+              style={{ display: "flex", gap: 6, marginBottom: shelfError ? 6 : 10 }}
             >
               <input
                 type="text"
@@ -594,7 +601,10 @@ export function SettingsDrawer({
                 placeholder="New custom shelf name..."
                 aria-label="New custom shelf name"
                 value={newShelfName}
-                onChange={(e) => setNewShelfName(e.target.value)}
+                onChange={(e) => {
+                  setNewShelfName(e.target.value);
+                  if (shelfError) setShelfError(null);
+                }}
               />
               <button
                 type="submit"
@@ -606,6 +616,11 @@ export function SettingsDrawer({
                 Add
               </button>
             </form>
+            {shelfError && (
+              <p className="desk-meta" role="alert" style={{ margin: "0 0 10px" }}>
+                {shelfError}
+              </p>
+            )}
 
             {shelves.length === 0 ? (
               <p className="desk-meta" style={{ margin: 0 }}>
@@ -654,33 +669,6 @@ export function SettingsDrawer({
           </div>
 
           <div className="control-group">
-            <div className="control-label">Word Lookups</div>
-            <label
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 10,
-                padding: "10px 12px",
-                border: "1px solid var(--border-subtle)",
-                backgroundColor: "var(--bg-page)",
-                cursor: "pointer",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={settings.onlineDictionaryEnabled}
-                onChange={(e) =>
-                  onUpdateSettings({ onlineDictionaryEnabled: e.target.checked })
-                }
-              />
-              <span style={{ fontSize: 13 }}>
-                Look up words online if the offline dictionary does not have them
-                (off by default)
-              </span>
-            </label>
-          </div>
-
-          <div className="control-group">
             <ShortcutEditor
               shortcuts={settings.shortcuts}
               onChange={(nextShortcuts) =>
@@ -694,7 +682,7 @@ export function SettingsDrawer({
             <p className="desk-meta" style={{ marginTop: 0, marginBottom: 12 }}>
               Everything in Olive Reader stays in one folder. Copy that folder to a
               USB drive or another PC to take your books, reading progress, and
-              notes with you.
+              bookmarks with you.
             </p>
             {EVERYDAY_FOLDERS.map((entry) => (
               <div key={entry.label} className="storage-row">

@@ -156,7 +156,8 @@ const ALLOWED_STYLE_PROPERTIES = new Set([
   "break-after",
 ]);
 
-const FOOTNOTE_ID_PATTERN = /^(fn|ftn|note|footnote|endnote|en|ref|n)[-_:.a-z0-9]*$/i;
+const FOOTNOTE_ID_PATTERN =
+  /^(?:(?:fn|ftn|footnote|endnote)[-_:.a-z0-9]*|(?:note|en|ref|n)[-_:.]*\d[-_:.a-z0-9]*)$/i;
 const EXTERNAL_URL_PATTERN = /^(https?:|ftp:|file:|\/\/)/i;
 const DANGEROUS_URL_PATTERN = /^(javascript:|vbscript:|data:(?!image\/(png|jpeg|jpg|gif|webp|avif);base64,))/i;
 
@@ -362,7 +363,26 @@ export function sanitizeBookHtml(
   options: SanitizeOptions
 ): SanitizedChapter {
   const parser = new DOMParser();
-  const parsedDoc = parser.parseFromString(rawHtml, "text/html");
+  const looksLikeXhtml =
+    /\.x(?:html|ml)$/i.test(options.chapterHref) ||
+    /^\s*<\?xml\b/i.test(rawHtml) ||
+    /xmlns\s*=\s*["']http:\/\/www\.w3\.org\/1999\/xhtml["']/i.test(rawHtml);
+
+  let parsedDoc: Document;
+  if (looksLikeXhtml) {
+    const xhtmlDoc = parser.parseFromString(rawHtml, "application/xhtml+xml");
+    if (!xhtmlDoc.querySelector("parsererror") && xhtmlDoc.body) {
+      parsedDoc = xhtmlDoc;
+    } else {
+      const expanded = rawHtml.replace(
+        /<(title|style|script)\b([^>]*?)\s*\/>/gi,
+        "<$1$2></$1>"
+      );
+      parsedDoc = parser.parseFromString(expanded, "text/html");
+    }
+  } else {
+    parsedDoc = parser.parseFromString(rawHtml, "text/html");
+  }
   const outDoc = document.implementation.createHTMLDocument("");
   const container = outDoc.createElement("div");
 

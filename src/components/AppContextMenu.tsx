@@ -135,14 +135,13 @@ export function AppContextMenu({
     top: 0,
   });
 
-  // Show/hide using native popover top-layer API when available.
-  useEffect(() => {
+  // Open/close top-layer popover and clamp coordinates inside viewport in a single layout pass.
+  useLayoutEffect(() => {
     const el = menuRef.current;
     if (!el) return;
 
     const hasPopover = typeof el.showPopover === "function";
     if (menu) {
-      setCoords({ left: menu.x, top: menu.y });
       if (hasPopover) {
         try {
           if (!el.matches(":popover-open")) {
@@ -152,12 +151,20 @@ export function AppContextMenu({
           // Ignore invalid state errors if already open.
         }
       }
-      requestAnimationFrame(() => {
+      const rect = el.getBoundingClientRect();
+      const pad = 8;
+      const maxLeft = Math.max(pad, window.innerWidth - rect.width - pad);
+      const maxTop = Math.max(pad, window.innerHeight - rect.height - pad);
+      const nextLeft = Math.min(Math.max(pad, menu.x), maxLeft);
+      const nextTop = Math.min(Math.max(pad, menu.y), maxTop);
+      setCoords({ left: nextLeft, top: nextTop });
+      const raf = requestAnimationFrame(() => {
         const firstBtn = el.querySelector<HTMLButtonElement>(
           "button.app-context-item:not(:disabled)"
         );
         firstBtn?.focus();
       });
+      return () => cancelAnimationFrame(raf);
     } else if (hasPopover) {
       try {
         if (el.matches(":popover-open")) {
@@ -169,22 +176,16 @@ export function AppContextMenu({
     }
   }, [menu]);
 
-  // Clamp coordinates cleanly inside the viewport after menu dimensions settle.
-  useLayoutEffect(() => {
-    if (!menu || !menuRef.current) return;
-    const rect = menuRef.current.getBoundingClientRect();
-    const pad = 8;
-    const maxLeft = Math.max(pad, window.innerWidth - rect.width - pad);
-    const maxTop = Math.max(pad, window.innerHeight - rect.height - pad);
-    const nextLeft = Math.min(Math.max(pad, menu.x), maxLeft);
-    const nextTop = Math.min(Math.max(pad, menu.y), maxTop);
-    setCoords({ left: nextLeft, top: nextTop });
-  }, [menu]);
-
-  // Dismiss on window resize, scroll, or fallback outside pointerdown/Escape.
+  // Dismiss on window resize, scroll outside menu, or fallback outside pointerdown/Escape.
   useEffect(() => {
     if (!menu) return;
-    const handleScrollOrResize = () => onClose();
+    const handleResize = () => onClose();
+    const handleScroll = (event: Event) => {
+      if (menuRef.current && menuRef.current.contains(event.target as Node)) {
+        return;
+      }
+      onClose();
+    };
     const handlePointerDown = (event: PointerEvent) => {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
         onClose();
@@ -218,13 +219,13 @@ export function AppContextMenu({
       }
     };
 
-    window.addEventListener("resize", handleScrollOrResize);
-    window.addEventListener("scroll", handleScrollOrResize, true);
+    window.addEventListener("resize", handleResize);
+    window.addEventListener("scroll", handleScroll, true);
     window.addEventListener("pointerdown", handlePointerDown, true);
     window.addEventListener("keydown", handleKeyDown, true);
     return () => {
-      window.removeEventListener("resize", handleScrollOrResize);
-      window.removeEventListener("scroll", handleScrollOrResize, true);
+      window.removeEventListener("resize", handleResize);
+      window.removeEventListener("scroll", handleScroll, true);
       window.removeEventListener("pointerdown", handlePointerDown, true);
       window.removeEventListener("keydown", handleKeyDown, true);
     };
@@ -589,7 +590,7 @@ export function AppContextMenu({
             onClick={() => run(() => onReaderOpenDrawer("annotations"))}
           >
             <Bookmark size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>Bookmarks & Notes</span>
+            <span>Bookmarks</span>
           </button>
 
           <button
@@ -641,9 +642,12 @@ export function AppContextMenu({
 
     if (target.kind === "input") {
       const el = target.element;
-      const start = el.selectionStart ?? 0;
-      const end = el.selectionEnd ?? 0;
-      const hasSelection = end > start;
+      const supportsSelectionRange =
+        el instanceof HTMLTextAreaElement ||
+        (el instanceof HTMLInputElement && el.selectionStart !== null);
+      const start = supportsSelectionRange ? (el.selectionStart ?? 0) : 0;
+      const end = supportsSelectionRange ? (el.selectionEnd ?? 0) : el.value.length;
+      const hasSelection = supportsSelectionRange ? end > start : el.value.length > 0;
       const editable = !el.readOnly && !el.disabled;
 
       return (
@@ -657,10 +661,14 @@ export function AppContextMenu({
               run(() => {
                 const selected = el.value.slice(start, end);
                 void navigator.clipboard.writeText(selected).catch(() => {});
-                const next = el.value.slice(0, start) + el.value.slice(end);
+                const next = supportsSelectionRange
+                  ? el.value.slice(0, start) + el.value.slice(end)
+                  : "";
                 setNativeInputValue(el, next);
                 el.focus();
-                el.setSelectionRange(start, start);
+                if (supportsSelectionRange) {
+                  el.setSelectionRange(start, start);
+                }
               })
             }
           >
@@ -696,12 +704,15 @@ export function AppContextMenu({
                   .readText()
                   .then((text) => {
                     if (!text) return;
-                    const next =
-                      el.value.slice(0, start) + text + el.value.slice(end);
+                    const next = supportsSelectionRange
+                      ? el.value.slice(0, start) + text + el.value.slice(end)
+                      : text.trim();
                     setNativeInputValue(el, next);
-                    const caret = start + text.length;
                     el.focus();
-                    el.setSelectionRange(caret, caret);
+                    if (supportsSelectionRange) {
+                      const caret = start + text.length;
+                      el.setSelectionRange(caret, caret);
+                    }
                   })
                   .catch(() => {});
               })

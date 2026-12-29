@@ -8,7 +8,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Info, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Info, X } from "lucide-react";
 import type { AppSettings, BookListItem } from "../../types/olive";
 import {
   getShortcutBinding,
@@ -16,20 +16,21 @@ import {
   matchesAnyMouseShortcut,
   matchesAnyShortcut,
 } from "../../lib/ipc";
+import { formatCssFontFamily } from "../../lib/customFonts";
 import {
   buildPageMapCacheKey,
   calculateSpreadMetrics,
   calculateSpreadTranslateX,
-  calculateTotalColumns,
-  calculateTotalSpreads,
   calculateWeightedBookProgressPercent,
   computeExactBookPageInfo,
+  createCharRangeForOffset,
   estimateCharOffsetForSpread,
   estimateSpreadForCharOffset,
-  findDomCharOffset,
-  findNodeForCharOffset,
+  findFirstCharOffsetForSpread,
   formatAnchor,
   loadCachedPageMap,
+  measureCharOffsetSpreadIndex,
+  measureRenderedColumns,
   measureTargetSpreadIndex,
   parseAnchor,
   resolvePageTargetFromFraction,
@@ -37,7 +38,6 @@ import {
   type SpreadMetrics,
 } from "./paginator";
 import {
-  resolveRelativeBookPath,
   sanitizeBookHtml,
   type FootnoteContent,
 } from "./sanitizer";
@@ -108,23 +108,6 @@ export interface BookSearchHit {
   anchor: string;
 }
 
-export interface ReflowableSelectionRect {
-  top: number;
-  left: number;
-  right: number;
-  bottom: number;
-  width: number;
-  height: number;
-}
-
-export interface ReflowableTextSelection {
-  word: string;
-  quote: string;
-  anchor: string;
-  chapterIndex: number;
-  rect: ReflowableSelectionRect;
-}
-
 export interface ReflowableProgressEvent {
   bookId: number;
   chapterIndex: number;
@@ -150,13 +133,11 @@ export interface ReflowableReaderProps {
   targetAnchor?: string | null;
   targetHref?: string | null;
   highlightQuery?: string | null;
-  onUpdateSettings?: (patch: Partial<AppSettings>) => void;
   onProgressChange?: (progress: ReflowableProgressEvent) => void;
   onTocLoaded?: (
     toc: ReflowableTocItem[],
     chapters: ReflowableChapterSummary[]
   ) => void;
-  onTextSelect?: (selection: ReflowableTextSelection | null) => void;
 }
 
 function isTauriRuntime(): boolean {
@@ -290,14 +271,12 @@ type PendingPosition =
   | { kind: "end" }
   | { kind: "spread"; index: number }
   | { kind: "fraction"; fraction: number }
-  | { kind: "charOffset"; offset: number }
+  | {
+      kind: "charOffset";
+      offset: number;
+      spreadHint?: { index: number; totalSpreads: number };
+    }
   | { kind: "fragment"; id: string };
-
-function extractPrimaryWord(quote: string): string {
-  const cleaned = quote.trim();
-  const match = /[A-Za-z][A-Za-z'-]{0,48}/.exec(cleaned);
-  return match ? match[0] : cleaned.split(/\s+/)[0] ?? "";
-}
 
 function normalizeHrefPath(href: string): { path: string; fragment: string | null } {
   const hashIdx = href.indexOf("#");
@@ -391,10 +370,8 @@ export function ReflowableReader({
   targetAnchor,
   targetHref,
   highlightQuery,
-  onUpdateSettings: _onUpdateSettings,
   onProgressChange,
   onTocLoaded,
-  onTextSelect,
 }: ReflowableReaderProps) {
   const [manifest, setManifest] = useState<ReflowableBookManifest | null>(null);
   const [chapterIndex, setChapterIndex] = useState(0);
@@ -407,7 +384,7 @@ export function ReflowableReader({
   const requestedLayout = settings.bookLayout;
 
   // Stage container measurement for exact CSS multi-column math.
-  const stageSlotRef = useRef<HTMLDivElement | null>(null);
+  const [stageSlotEl, setStageSlotEl] = useState<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const columnsRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -428,46 +405,81 @@ export function ReflowableReader({
     columns: 1,
     cacheKey: null,
   });
-  const [chapterPageCounts, setChapterPageCounts] = useState<number[] | null>(null);
+  const [chapterPageMap, setChapterPageMap] = useState<{
+    cacheKey: string;
+    counts: number[];
+  } | null>(null);
   const [scrubFraction, setScrubFraction] = useState<number | null>(null);
   const [isDraggingScrub, setIsDraggingScrub] = useState(false);
   const [footnotePopup, setFootnotePopup] = useState<ActiveFootnotePopup | null>(null);
+  const [positionVersion, setPositionVersion] = useState(0);
+  const [isContentRevealed, setIsContentRevealed] = useState(false);
+  const [suppressTransformTransition, setSuppressTransformTransition] = useState(true);
 
   // Caches scoped to current book.
   const progressTrackRef = useRef<HTMLDivElement | null>(null);
+  const initialLoadRef = useRef(true);
   const chapterCacheRef = useRef<Map<number, ReflowableChapterPayload>>(new Map());
   const dataUriCacheRef = useRef<Map<string, string>>(new Map());
   const allChaptersHtmlRef = useRef<{ bookId: number; items: ReflowableChapterHtmlItem[] } | null>(null);
-  const pendingPositionRef = useRef<PendingPosition>({ kind: "start" });
+  const pendingPositionRef = useRef<PendingPosition | null>({ kind: "start" });
   const currentCharOffsetRef = useRef<number>(0);
+  const currentScrollFractionRef = useRef<number>(0);
   const lastAppliedTargetAnchorRef = useRef<string | null>(null);
   const lastAppliedTargetHrefRef = useRef<string | null>(null);
   const prevRequestedLayoutRef = useRef(requestedLayout);
+  const activeBookIdRef = useRef<number>(book.id);
+  activeBookIdRef.current = book.id;
+  const footnotePopupRef = useRef<ActiveFootnotePopup | null>(null);
+  footnotePopupRef.current = footnotePopup;
+  const footnoteReqIdRef = useRef<number>(0);
+  const jumpRafRef = useRef<{ raf1: number; raf2: number }>({ raf1: 0, raf2: 0 });
+  const spreadIndexRef = useRef<number>(0);
+  spreadIndexRef.current = spreadIndex;
 
-  // Measure reading viewport slot via ResizeObserver.
-  useEffect(() => {
-    const el = stageSlotRef.current;
-    if (!el) return;
+  const measureStageSlot = useCallback((el: HTMLDivElement) => {
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      const nextW = Math.floor(rect.width);
+      const nextH = Math.floor(rect.height);
+      setStageSize((prev) => {
+        if (prev.width === nextW && prev.height === nextH) {
+          return prev;
+        }
+        return { width: nextW, height: nextH };
+      });
+    }
+  }, []);
 
-    const updateSize = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        setStageSize((prev) => {
-          const nextW = Math.floor(rect.width);
-          const nextH = Math.floor(rect.height);
-          if (Math.abs(prev.width - nextW) < 2 && Math.abs(prev.height - nextH) < 2) {
-            return prev;
-          }
-          return { width: nextW, height: nextH };
-        });
+  // Measure reading viewport slot via ResizeObserver + window resize fallback.
+  useLayoutEffect(() => {
+    if (!stageSlotEl) return;
+
+    measureStageSlot(stageSlotEl);
+
+    let rafId = 0;
+    const scheduleMeasure = () => {
+      measureStageSlot(stageSlotEl);
+      if (rafId) {
+        cancelAnimationFrame(rafId);
       }
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        measureStageSlot(stageSlotEl);
+      });
     };
 
-    updateSize();
-    const observer = new ResizeObserver(() => updateSize());
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
+    const observer = new ResizeObserver(() => measureStageSlot(stageSlotEl));
+    observer.observe(stageSlotEl);
+    window.addEventListener("resize", scheduleMeasure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", scheduleMeasure);
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [stageSlotEl, measureStageSlot]);
 
   const metrics: SpreadMetrics = useMemo(
     () => calculateSpreadMetrics(requestedLayout, stageSize.width, stageSize.height),
@@ -493,35 +505,37 @@ export function ReflowableReader({
     settings.lineHeight,
   ]);
 
+  const chapterPageCounts = useMemo(
+    () =>
+      chapterPageMap && pageMapCacheKey && chapterPageMap.cacheKey === pageMapCacheKey
+        ? chapterPageMap.counts
+        : null,
+    [chapterPageMap, pageMapCacheKey]
+  );
+
   // Synchronously re-measure reading slot after layout class changes on `.reflow-book-sheet`
   // so switching Spread -> Single -> Spread never gets trapped by Single's 720px max-width.
   useLayoutEffect(() => {
     if (prevRequestedLayoutRef.current !== requestedLayout) {
       prevRequestedLayoutRef.current = requestedLayout;
+      setSuppressTransformTransition(true);
       if (chapterPayload) {
-        pendingPositionRef.current = {
-          kind: "charOffset",
-          offset: currentCharOffsetRef.current,
-        };
+        pendingPositionRef.current =
+          requestedLayout === "scroll"
+            ? { kind: "fraction", fraction: currentScrollFractionRef.current }
+            : {
+                kind: "charOffset",
+                offset: currentCharOffsetRef.current,
+              };
       }
     }
 
-    const el = stageSlotRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      const nextW = Math.floor(rect.width);
-      const nextH = Math.floor(rect.height);
-      setStageSize((prev) => {
-        if (Math.abs(prev.width - nextW) < 2 && Math.abs(prev.height - nextH) < 2) {
-          return prev;
-        }
-        return { width: nextW, height: nextH };
-      });
+    if (stageSlotEl) {
+      measureStageSlot(stageSlotEl);
     }
-    // Only re-measure synchronously when the requested layout changes.
+    // Only re-measure synchronously when the requested layout or slot node changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [requestedLayout]);
+  }, [requestedLayout, stageSlotEl, measureStageSlot]);
 
   // Load book manifest whenever `book.id` changes.
   useEffect(() => {
@@ -531,13 +545,18 @@ export function ReflowableReader({
     allChaptersHtmlRef.current = null;
     lastAppliedTargetAnchorRef.current = null;
     lastAppliedTargetHrefRef.current = null;
-    setChapterPageCounts(null);
+    footnoteReqIdRef.current += 1;
+    setChapterPageMap(null);
     setLiveMeasure({ chapterIndex: -1, columns: 1, cacheKey: null });
     setFootnotePopup(null);
     setErrorMsg(null);
+    initialLoadRef.current = true;
+    setIsContentRevealed(false);
+    setSuppressTransformTransition(true);
     setLoadingManifest(true);
     setManifest(null);
     setChapterPayload(null);
+    currentScrollFractionRef.current = 0;
 
     openReflowableBook(book.id)
       .then((loaded) => {
@@ -554,6 +573,10 @@ export function ReflowableReader({
           pendingPositionRef.current = {
             kind: "charOffset",
             offset: parsed.charOffset,
+            spreadHint:
+              parsed.spreadIndex !== undefined && parsed.totalSpreads !== undefined
+                ? { index: parsed.spreadIndex, totalSpreads: parsed.totalSpreads }
+                : undefined,
           };
           currentCharOffsetRef.current = parsed.charOffset;
           setChapterIndex(clampedChapter);
@@ -605,6 +628,33 @@ export function ReflowableReader({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [book.id]);
 
+  // Cancel any scheduled jump animation frames on unmount.
+  useEffect(() => {
+    return () => {
+      if (jumpRafRef.current.raf1) {
+        cancelAnimationFrame(jumpRafRef.current.raf1);
+        jumpRafRef.current.raf1 = 0;
+      }
+      if (jumpRafRef.current.raf2) {
+        cancelAnimationFrame(jumpRafRef.current.raf2);
+        jumpRafRef.current.raf2 = 0;
+      }
+    };
+  }, []);
+
+  // Resolve cached chapters synchronously before paint so turning pages never flashes the old chapter.
+  useLayoutEffect(() => {
+    if (!manifest || manifest.chapters.length === 0) return;
+    const safeIdx = Math.min(Math.max(0, chapterIndex), manifest.chapters.length - 1);
+    const cached = chapterCacheRef.current.get(safeIdx);
+    if (cached) {
+      footnoteReqIdRef.current += 1;
+      setFootnotePopup(null);
+      setChapterPayload(cached);
+      setLoadingChapter(false);
+    }
+  }, [manifest, chapterIndex]);
+
   // Fetch chapter HTML whenever manifest or chapterIndex changes.
   useEffect(() => {
     if (!manifest) return;
@@ -616,12 +666,17 @@ export function ReflowableReader({
     const safeIdx = Math.min(Math.max(0, chapterIndex), manifest.chapters.length - 1);
     const cached = chapterCacheRef.current.get(safeIdx);
     if (cached) {
+      footnoteReqIdRef.current += 1;
+      setFootnotePopup(null);
       setChapterPayload(cached);
       setLoadingChapter(false);
       return;
     }
 
     let cancelled = false;
+    footnoteReqIdRef.current += 1;
+    setIsContentRevealed(false);
+    setSuppressTransformTransition(true);
     setLoadingChapter(true);
     setFootnotePopup(null);
 
@@ -696,8 +751,21 @@ export function ReflowableReader({
   const repositionToPending = useCallback(() => {
     const colEl = columnsRef.current;
     if (!colEl) return;
+    if (chapterPayload && chapterPayload.chapterIndex !== chapterIndex) {
+      return;
+    }
 
-    const pending = pendingPositionRef.current;
+    if (viewportRef.current) {
+      viewportRef.current.scrollLeft = 0;
+    }
+
+    const pending = pendingPositionRef.current ??
+      (metrics.effectiveLayout === "scroll"
+        ? { kind: "fraction" as const, fraction: currentScrollFractionRef.current }
+        : {
+            kind: "charOffset" as const,
+            offset: currentCharOffsetRef.current,
+          });
 
     if (metrics.effectiveLayout === "scroll") {
       setTotalSpreads(1);
@@ -711,11 +779,8 @@ export function ReflowableReader({
             target.scrollIntoView({ block: "start" });
           }
         } else if (pending.kind === "charOffset" && pending.offset > 0) {
-          const located = findNodeForCharOffset(colEl, pending.offset);
-          if (located) {
-            const range = document.createRange();
-            range.setStart(located.node, located.offset);
-            range.collapse(true);
+          const range = createCharRangeForOffset(colEl, pending.offset);
+          if (range) {
             const rect = range.getBoundingClientRect();
             const scrollerRect = scroller.getBoundingClientRect();
             scroller.scrollTop = Math.max(
@@ -732,12 +797,20 @@ export function ReflowableReader({
         } else {
           scroller.scrollTop = 0;
         }
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        const settledFrac =
+          maxScroll > 0 ? Math.min(1, Math.max(0, scroller.scrollTop / maxScroll)) : 1;
+        currentScrollFractionRef.current = settledFrac;
+        setScrollFraction(settledFrac);
+        currentCharOffsetRef.current = Math.floor(settledFrac * sanitized.plainText.length);
       }
+      pendingPositionRef.current = null;
+      setPositionVersion((v) => v + 1);
       return;
     }
 
-    const computedColumns = calculateTotalColumns(colEl.scrollWidth, metrics);
-    const computedSpreads = calculateTotalSpreads(colEl.scrollWidth, metrics);
+    const computedColumns = measureRenderedColumns(colEl, metrics);
+    const computedSpreads = Math.max(1, Math.ceil(computedColumns / metrics.columnsPerSpread));
     if (chapterPayload) {
       setLiveMeasure({
         chapterIndex: chapterPayload.chapterIndex,
@@ -764,25 +837,52 @@ export function ReflowableReader({
         nextSpread = measureTargetSpreadIndex(colEl, targetEl, metrics, computedSpreads);
       }
     } else if (pending.kind === "charOffset") {
-      const located = findNodeForCharOffset(colEl, pending.offset);
-      if (located) {
-        const range = document.createRange();
-        range.setStart(located.node, located.offset);
-        range.collapse(true);
-        nextSpread = measureTargetSpreadIndex(colEl, range, metrics, computedSpreads);
+      if (pending.spreadHint && pending.spreadHint.totalSpreads === computedSpreads) {
+        nextSpread = Math.min(Math.max(0, pending.spreadHint.index), computedSpreads - 1);
       } else {
-        nextSpread = estimateSpreadForCharOffset(
-          sanitized.plainText.length,
+        const measuredSpread = measureCharOffsetSpreadIndex(
+          colEl,
           pending.offset,
+          metrics,
           computedSpreads
         );
+        if (measuredSpread !== null) {
+          nextSpread = measuredSpread;
+        } else {
+          nextSpread = estimateSpreadForCharOffset(
+            sanitized.plainText.length,
+            pending.offset,
+            computedSpreads
+          );
+        }
       }
     }
 
-    setSpreadIndex(Math.min(Math.max(0, nextSpread), computedSpreads - 1));
-  }, [chapterPayload, metrics, pageMapCacheKey, sanitized.plainText.length]);
+    const clampedNextSpread = Math.min(Math.max(0, nextSpread), computedSpreads - 1);
+    pendingPositionRef.current = null;
+    setSpreadIndex(clampedNextSpread);
+    setPositionVersion((v) => v + 1);
+  }, [chapterIndex, chapterPayload, metrics, pageMapCacheKey, sanitized.plainText.length]);
 
-  // Handle external `targetAnchor` jumps (from In-Book Search or Bookmarks/Highlights).
+  const scheduleInstantReposition = useCallback(() => {
+    if (jumpRafRef.current.raf1) {
+      cancelAnimationFrame(jumpRafRef.current.raf1);
+    }
+    if (jumpRafRef.current.raf2) {
+      cancelAnimationFrame(jumpRafRef.current.raf2);
+    }
+    setSuppressTransformTransition(true);
+    jumpRafRef.current.raf1 = requestAnimationFrame(() => {
+      jumpRafRef.current.raf1 = 0;
+      repositionToPending();
+      jumpRafRef.current.raf2 = requestAnimationFrame(() => {
+        jumpRafRef.current.raf2 = 0;
+        setSuppressTransformTransition(false);
+      });
+    });
+  }, [repositionToPending]);
+
+  // Handle external `targetAnchor` jumps (from In-Book Search or Bookmarks).
   useEffect(() => {
     if (!targetAnchor) {
       lastAppliedTargetAnchorRef.current = null;
@@ -794,19 +894,26 @@ export function ReflowableReader({
 
     const parsed = parseAnchor(targetAnchor);
     if (!parsed) return;
+    footnoteReqIdRef.current += 1;
+    setFootnotePopup(null);
     const clamped = Math.min(
       Math.max(0, parsed.chapterIndex),
       Math.max(0, manifest.chapters.length - 1)
     );
-    pendingPositionRef.current = { kind: "charOffset", offset: parsed.charOffset };
+    pendingPositionRef.current = {
+      kind: "charOffset",
+      offset: parsed.charOffset,
+      spreadHint:
+        parsed.spreadIndex !== undefined && parsed.totalSpreads !== undefined
+          ? { index: parsed.spreadIndex, totalSpreads: parsed.totalSpreads }
+          : undefined,
+    };
     currentCharOffsetRef.current = parsed.charOffset;
     if (clamped !== chapterIndex) {
+      setSuppressTransformTransition(true);
       setChapterIndex(clamped);
     } else {
-      // Already in the right chapter; trigger immediate reposition in DOM.
-      requestAnimationFrame(() => {
-        repositionToPending();
-      });
+      scheduleInstantReposition();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetAnchor, manifest]);
@@ -824,40 +931,54 @@ export function ReflowableReader({
     const resolved = resolveHrefTarget(targetHref);
     if (!resolved) return;
 
+    footnoteReqIdRef.current += 1;
+    setFootnotePopup(null);
     pendingPositionRef.current = resolved.fragment
       ? { kind: "fragment", id: resolved.fragment }
       : { kind: "start" };
     if (resolved.chapterIndex !== chapterIndex) {
+      setSuppressTransformTransition(true);
       setChapterIndex(resolved.chapterIndex);
     } else {
-      requestAnimationFrame(() => {
-        repositionToPending();
-      });
+      scheduleInstantReposition();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetHref, manifest]);
 
-  // Re-measure whenever chapter HTML, layout metrics, or typography settings change,
-  // preserving the reader's character offset on resize/typography updates.
-  useEffect(() => {
-    if (!chapterPayload) return;
+  // Synchronously measure and reposition BEFORE paint whenever chapter HTML,
+  // layout metrics, or typography settings change, then reveal smoothly on the exact page.
+  useLayoutEffect(() => {
+    if (!chapterPayload || loadingChapter || chapterPayload.chapterIndex !== chapterIndex) {
+      return;
+    }
     const colEl = columnsRef.current;
     if (!colEl) return;
 
     applySearchHighlights(colEl, highlightQuery);
+    setSuppressTransformTransition(true);
+    repositionToPending();
 
-    const frame = requestAnimationFrame(() => {
-      repositionToPending();
-      // Subsequent resizes or font changes should preserve current reading offset.
-      pendingPositionRef.current = {
-        kind: "charOffset",
-        offset: currentCharOffsetRef.current,
-      };
+    let raf2 = 0;
+    let raf3 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        initialLoadRef.current = false;
+        setIsContentRevealed(true);
+        raf3 = requestAnimationFrame(() => {
+          setSuppressTransformTransition(false);
+        });
+      });
     });
 
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      if (raf3) cancelAnimationFrame(raf3);
+    };
   }, [
     chapterPayload,
+    loadingChapter,
+    chapterIndex,
     sanitized.html,
     highlightQuery,
     metrics,
@@ -870,25 +991,36 @@ export function ReflowableReader({
   // Attach image fallback & re-measure listener for Light Novel illustrations.
   useEffect(() => {
     const colEl = columnsRef.current;
-    if (!colEl || !chapterPayload) return;
+    if (!colEl || !chapterPayload || loadingChapter || chapterPayload.chapterIndex !== chapterIndex) {
+      return;
+    }
 
+    let cancelled = false;
+    const bookId = chapterPayload.bookId;
     const images = Array.from(colEl.querySelectorAll("img"));
     const cleanups: Array<() => void> = [];
 
+    const remeasureForImage = () => {
+      if (cancelled || activeBookIdRef.current !== bookId) return;
+      if (metrics.effectiveLayout === "scroll") return;
+      const cols = measureRenderedColumns(colEl, metrics);
+      const nextTotal = Math.max(1, Math.ceil(cols / metrics.columnsPerSpread));
+      setLiveMeasure({
+        chapterIndex: chapterPayload.chapterIndex,
+        columns: cols,
+        cacheKey: pageMapCacheKey,
+      });
+      setTotalSpreads(nextTotal);
+      setSpreadIndex((prev) => Math.min(prev, nextTotal - 1));
+    };
+
     for (const img of images) {
       const onLoad = () => {
-        if (metrics.effectiveLayout !== "scroll") {
-          setLiveMeasure({
-            chapterIndex: chapterPayload.chapterIndex,
-            columns: calculateTotalColumns(colEl.scrollWidth, metrics),
-            cacheKey: pageMapCacheKey,
-          });
-          const nextTotal = calculateTotalSpreads(colEl.scrollWidth, metrics);
-          setTotalSpreads(nextTotal);
-        }
+        remeasureForImage();
       };
 
       const onError = () => {
+        if (cancelled || activeBookIdRef.current !== bookId) return;
         const resourcePath = img.getAttribute("data-olive-resource");
         if (!resourcePath || img.dataset.oliveFallbackTried === "1") {
           return;
@@ -901,8 +1033,9 @@ export function ReflowableReader({
         }
         if (!isTauriRuntime()) return;
 
-        readReflowableResourceBase64(chapterPayload.bookId, resourcePath)
+        readReflowableResourceBase64(bookId, resourcePath)
           .then((res) => {
+            if (cancelled || activeBookIdRef.current !== bookId) return;
             const uri = `data:${res.mimeType};base64,${res.dataBase64}`;
             dataUriCacheRef.current.set(resourcePath, uri);
             img.src = uri;
@@ -919,16 +1052,23 @@ export function ReflowableReader({
         img.removeEventListener("error", onError);
       });
 
-      // If `src` is empty (non-protocol fallback), fetch base64 immediately.
+      // Handle already-settled images or non-protocol fallback.
       if (!img.getAttribute("src") && img.getAttribute("data-olive-resource")) {
         onError();
+      } else if (img.complete) {
+        if (img.naturalWidth > 0) {
+          remeasureForImage();
+        } else if (img.getAttribute("data-olive-resource")) {
+          onError();
+        }
       }
     }
 
     return () => {
+      cancelled = true;
       for (const fn of cleanups) fn();
     };
-  }, [chapterPayload, sanitized.html, metrics, pageMapCacheKey]);
+  }, [chapterIndex, chapterPayload, loadingChapter, sanitized.html, metrics, pageMapCacheKey]);
 
   const chapterWeights = useMemo(
     () => (manifest?.chapters ?? []).map((c) => Math.max(1, c.charWeight ?? 1)),
@@ -947,11 +1087,11 @@ export function ReflowableReader({
 
     const cached = loadCachedPageMap(pageMapCacheKey, expectedCount);
     if (cached) {
-      setChapterPageCounts(cached);
+      setChapterPageMap({ cacheKey: pageMapCacheKey, counts: cached });
       return;
     }
 
-    setChapterPageCounts(null);
+    setChapterPageMap(null);
 
     if (!isTauriRuntime()) {
       return;
@@ -1014,7 +1154,7 @@ export function ReflowableReader({
 
         const colEl = document.createElement("div");
         colEl.className = "reflow-prose reflow-columns";
-        colEl.style.fontFamily = `"${settings.fontFamily}", var(--font-serif)`;
+        colEl.style.fontFamily = `${formatCssFontFamily(settings.fontFamily)}, var(--font-serif)`;
         colEl.style.fontSize = `${settings.fontSize}px`;
         colEl.style.lineHeight = String(settings.lineHeight);
         colEl.style.height = `${metrics.viewportHeightPx}px`;
@@ -1052,7 +1192,7 @@ export function ReflowableReader({
             for (const img of imgs) {
               img.setAttribute("src", BLANK_PX);
             }
-            counts[idx] = Math.max(1, calculateTotalColumns(colEl.scrollWidth, metrics));
+            counts[idx] = Math.max(1, measureRenderedColumns(colEl, metrics));
           }
 
           if (idx < expectedCount) {
@@ -1060,7 +1200,7 @@ export function ReflowableReader({
           } else {
             cleanupHost();
             saveCachedPageMap(pageMapCacheKey, counts);
-            setChapterPageCounts(counts);
+            setChapterPageMap({ cacheKey: pageMapCacheKey, counts });
           }
         };
 
@@ -1111,7 +1251,7 @@ export function ReflowableReader({
       const next = chapterPageCounts.slice();
       next[chapterIndex] = safeCols;
       saveCachedPageMap(pageMapCacheKey, next);
-      setChapterPageCounts(next);
+      setChapterPageMap({ cacheKey: pageMapCacheKey, counts: next });
     }
   }, [
     chapterIndex,
@@ -1176,7 +1316,7 @@ export function ReflowableReader({
 
     for (const entry of manifest?.toc ?? []) {
       const label = entry.label.trim();
-      if (!label || /^chapter\s+\d+$/i.test(label)) continue;
+      if (!label) continue;
       const idx = spineIdxByHref.get(normalizeHref(entry.href));
       if (idx !== undefined && !tocTitleBySpineIdx.has(idx)) {
         tocTitleBySpineIdx.set(idx, label);
@@ -1187,10 +1327,7 @@ export function ReflowableReader({
     let activeTitle = "";
     for (const ch of chapters) {
       const raw = (ch.title ?? "").trim();
-      const explicitTitle =
-        raw && !/^chapter\s+\d+$/i.test(raw)
-          ? raw
-          : tocTitleBySpineIdx.get(ch.index) ?? "";
+      const explicitTitle = raw || tocTitleBySpineIdx.get(ch.index) || "";
       if (explicitTitle) {
         activeTitle = explicitTitle;
       }
@@ -1202,12 +1339,10 @@ export function ReflowableReader({
   const chapterCount = manifest?.chapters.length ?? 0;
   const bookDisplayTitle = manifest?.metadata.title || book.title;
 
-  // Resolve real chapter title (never showing synthetic "Chapter N" labels),
-  // inheriting the active chapter name on continuation spine files/illustrations.
+  // Resolve chapter title, inheriting the active chapter name on continuation spine files/illustrations.
   const displayChapterTitle = useMemo(() => {
     const rawTitle = (chapterPayload?.title ?? "").trim();
-    const isSynthetic = /^chapter\s+\d+$/i.test(rawTitle);
-    if (rawTitle && !isSynthetic) {
+    if (rawTitle) {
       return rawTitle;
     }
     if (sanitized.html && typeof DOMParser !== "undefined") {
@@ -1218,8 +1353,7 @@ export function ReflowableReader({
         if (
           headingText &&
           headingText.length <= 90 &&
-          headingText.toLowerCase() !== bookDisplayTitle.trim().toLowerCase() &&
-          !/^chapter\s+\d+$/i.test(headingText)
+          headingText.toLowerCase() !== bookDisplayTitle.trim().toLowerCase()
         ) {
           return headingText;
         }
@@ -1230,17 +1364,65 @@ export function ReflowableReader({
     return resolvedChapterTitles[chapterIndex] ?? "";
   }, [chapterIndex, chapterPayload?.title, resolvedChapterTitles, sanitized.html, bookDisplayTitle]);
 
-  // Keep `currentCharOffsetRef` synced & report progress upward whenever spread/chapter moves.
+  // Keep `currentCharOffsetRef` synced & report progress upward whenever spread/chapter/scroll settles.
   useEffect(() => {
-    if (!manifest || !chapterPayload) return;
-    if (metrics.effectiveLayout === "scroll") return;
-    const estimatedOffset = estimateCharOffsetForSpread(
-      sanitized.plainText.length,
+    if (
+      !manifest ||
+      !chapterPayload ||
+      loadingChapter ||
+      chapterPayload.chapterIndex !== chapterIndex ||
+      pendingPositionRef.current !== null
+    ) {
+      return;
+    }
+
+    if (metrics.effectiveLayout === "scroll") {
+      const scroller = scrollContainerRef.current;
+      const maxScroll = scroller
+        ? Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+        : 0;
+      const frac =
+        scroller && maxScroll > 0
+          ? Math.min(1, Math.max(0, scroller.scrollTop / maxScroll))
+          : 1;
+      currentScrollFractionRef.current = frac;
+      const offset = Math.floor(frac * sanitized.plainText.length);
+      currentCharOffsetRef.current = offset;
+      const overall = calculateWeightedBookProgressPercent(
+        chapterIndex,
+        chapterWeights,
+        frac
+      );
+      onProgressChange?.({
+        bookId: manifest.bookId,
+        chapterIndex,
+        chapterCount: manifest.chapters.length,
+        chapterTitle: displayChapterTitle || chapterPayload.title,
+        spreadIndex: 0,
+        totalSpreads: 1,
+        progressPercent: overall,
+        anchor: formatAnchor(chapterIndex, offset),
+      });
+      return;
+    }
+
+    const colEl = columnsRef.current;
+    const measuredOffset = colEl
+      ? findFirstCharOffsetForSpread(colEl, spreadIndex, metrics)
+      : null;
+    const effectiveOffset =
+      measuredOffset !== null
+        ? measuredOffset
+        : estimateCharOffsetForSpread(
+            sanitized.plainText.length,
+            spreadIndex,
+            totalSpreads
+          );
+    currentCharOffsetRef.current = effectiveOffset;
+    const anchor = formatAnchor(chapterIndex, effectiveOffset, {
       spreadIndex,
-      totalSpreads
-    );
-    currentCharOffsetRef.current = estimatedOffset;
-    const anchor = formatAnchor(chapterIndex, estimatedOffset);
+      totalSpreads,
+    });
     const chapterFrac =
       (Math.min(Math.max(0, spreadIndex), Math.max(1, totalSpreads) - 1) + 1) /
       Math.max(1, totalSpreads);
@@ -1267,11 +1449,13 @@ export function ReflowableReader({
   }, [
     manifest,
     chapterPayload,
+    loadingChapter,
     chapterIndex,
     chapterWeights,
     displayChapterTitle,
     exactPageInfo,
-    metrics.effectiveLayout,
+    metrics,
+    positionVersion,
     spreadIndex,
     totalSpreads,
     sanitized.plainText.length,
@@ -1286,6 +1470,7 @@ export function ReflowableReader({
     if (metrics.effectiveLayout === "scroll") {
       if (chapterIndex < manifest.chapters.length - 1) {
         pendingPositionRef.current = { kind: "start" };
+        setSuppressTransformTransition(true);
         setSpreadIndex(0);
         setChapterIndex((prev) => prev + 1);
       }
@@ -1296,6 +1481,7 @@ export function ReflowableReader({
       setSpreadIndex((prev) => prev + 1);
     } else if (chapterIndex < manifest.chapters.length - 1) {
       pendingPositionRef.current = { kind: "start" };
+      setSuppressTransformTransition(true);
       setSpreadIndex(0);
       setChapterIndex((prev) => prev + 1);
     }
@@ -1308,6 +1494,7 @@ export function ReflowableReader({
     if (metrics.effectiveLayout === "scroll") {
       if (chapterIndex > 0) {
         pendingPositionRef.current = { kind: "start" };
+        setSuppressTransformTransition(true);
         setSpreadIndex(0);
         setChapterIndex((prev) => prev - 1);
       }
@@ -1324,6 +1511,7 @@ export function ReflowableReader({
         Math.ceil(Math.max(1, prevCols) / metrics.columnsPerSpread) - 1
       );
       pendingPositionRef.current = { kind: "end" };
+      setSuppressTransformTransition(true);
       setSpreadIndex(prevLastSpread);
       setChapterIndex(prevIdx);
     }
@@ -1337,7 +1525,47 @@ export function ReflowableReader({
     spreadIndex,
   ]);
 
-  // Keyboard & mouse navigation & Escape dismissal for inline footnote popups.
+  // Capture-phase Escape handler so footnote popups dismiss before ReaderShell closes the book.
+  useEffect(() => {
+    const handleFootnoteEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !footnotePopupRef.current) return;
+      if (isModalOverlayOpen({ includeReaderDrawer: true })) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      footnoteReqIdRef.current += 1;
+      setFootnotePopup(null);
+    };
+
+    const handleOutsidePointerDown = (event: PointerEvent) => {
+      if (!footnotePopupRef.current) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.closest(".reflow-footnote-popup") ||
+        target?.closest('a[data-olive-noteref="true"]')
+      ) {
+        return;
+      }
+      footnoteReqIdRef.current += 1;
+      setFootnotePopup(null);
+    };
+
+    const handleWindowResize = () => {
+      if (!footnotePopupRef.current) return;
+      footnoteReqIdRef.current += 1;
+      setFootnotePopup(null);
+    };
+
+    window.addEventListener("keydown", handleFootnoteEscape, true);
+    window.addEventListener("pointerdown", handleOutsidePointerDown, true);
+    window.addEventListener("resize", handleWindowResize);
+    return () => {
+      window.removeEventListener("keydown", handleFootnoteEscape, true);
+      window.removeEventListener("pointerdown", handleOutsidePointerDown, true);
+      window.removeEventListener("resize", handleWindowResize);
+    };
+  }, []);
+
+  // Keyboard & mouse navigation shortcuts.
   useEffect(() => {
     const nextBindings = [
       getShortcutBinding(settings.shortcuts, "nextPage", "ArrowRight"),
@@ -1349,26 +1577,20 @@ export function ReflowableReader({
     ];
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (isModalOverlayOpen()) {
+      if (isModalOverlayOpen({ includeReaderDrawer: true })) {
         return;
       }
 
       const target = event.target as HTMLElement | null;
-      const isTyping =
+      const isTextInput =
         target &&
-        (target.tagName === "INPUT" ||
+        ((target.tagName === "INPUT" &&
+          (target as HTMLInputElement).type !== "range") ||
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
           target.isContentEditable);
 
-      if (event.key === "Escape" && footnotePopup) {
-        event.preventDefault();
-        event.stopPropagation();
-        setFootnotePopup(null);
-        return;
-      }
-
-      if (isTyping) {
+      if (isTextInput) {
         return;
       }
 
@@ -1379,13 +1601,16 @@ export function ReflowableReader({
         event.preventDefault();
         goPrev();
       } else if (!event.ctrlKey && !event.metaKey && !event.altKey) {
-        if (event.key === "PageDown") {
+        if (event.key === "PageDown" && metrics.effectiveLayout !== "scroll") {
           event.preventDefault();
           goNext();
-        } else if (event.key === "PageUp") {
+        } else if (event.key === "PageUp" && metrics.effectiveLayout !== "scroll") {
           event.preventDefault();
           goPrev();
         } else if (event.key === " " && metrics.effectiveLayout !== "scroll") {
+          if (target?.closest("button, a, [role='button'], [role='slider'], summary")) {
+            return;
+          }
           const sel = window.getSelection();
           if (sel && !sel.isCollapsed) return;
           event.preventDefault();
@@ -1400,13 +1625,15 @@ export function ReflowableReader({
 
     const handleMouseDown = (event: MouseEvent) => {
       if (event.button !== 3 && event.button !== 4) return;
-      if (isModalOverlayOpen()) return;
+      if (isModalOverlayOpen({ includeReaderDrawer: true })) return;
 
       if (matchesAnyMouseShortcut(event, nextBindings)) {
         event.preventDefault();
+        event.stopImmediatePropagation();
         goNext();
       } else if (matchesAnyMouseShortcut(event, prevBindings)) {
         event.preventDefault();
+        event.stopImmediatePropagation();
         goPrev();
       }
     };
@@ -1417,7 +1644,7 @@ export function ReflowableReader({
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("mousedown", handleMouseDown);
     };
-  }, [footnotePopup, goNext, goPrev, metrics.effectiveLayout, settings.shortcuts]);
+  }, [goNext, goPrev, metrics.effectiveLayout, settings.shortcuts]);
 
   // Inline footnote lookup & internal link interception.
   const openFootnoteFromAnchor = useCallback(
@@ -1427,6 +1654,18 @@ export function ReflowableReader({
         anchorEl.getAttribute("data-olive-footnote-href") ??
         anchorEl.getAttribute("data-olive-internal-href") ??
         "";
+
+      const reqId = footnoteReqIdRef.current + 1;
+      footnoteReqIdRef.current = reqId;
+      const originBookId = manifest?.bookId ?? book.id;
+      const originChapter = chapterIndex;
+      const originSpread = spreadIndexRef.current;
+
+      // Snapshot anchor geometry BEFORE any async fetch so detached nodes never clamp at (0,0).
+      const rect = anchorEl.getBoundingClientRect();
+      const rawLeft = rect.left || clickEvent.clientX;
+      const rawTop = rect.bottom + 10;
+      const anchorTop = rect.top || clickEvent.clientY;
 
       const label = (anchorEl.textContent ?? targetId).trim() || "Note";
       let htmlContent = "";
@@ -1457,6 +1696,9 @@ export function ReflowableReader({
                 manifest.bookId,
                 resolved.chapterIndex
               );
+              if (activeBookIdRef.current !== originBookId) {
+                return;
+              }
               chapterCacheRef.current.set(resolved.chapterIndex, otherChapter);
             }
             const otherSanitized = sanitizeBookHtml(otherChapter.html, {
@@ -1480,24 +1722,31 @@ export function ReflowableReader({
         }
       }
 
+      if (
+        footnoteReqIdRef.current !== reqId ||
+        activeBookIdRef.current !== originBookId ||
+        chapterIndex !== originChapter ||
+        spreadIndexRef.current !== originSpread
+      ) {
+        return;
+      }
+
       if (!htmlContent) {
         htmlContent = "<p>Footnote content could not be located in this volume.</p>";
       }
 
       const popupWidth = 340;
-      const popupEstHeight = 200;
+      const popupMaxHeight = 280;
       const margin = 16;
-      const rect = anchorEl.getBoundingClientRect();
-      const rawLeft = rect.left || clickEvent.clientX;
-      const rawTop = rect.bottom + 10;
+      const minLeft = settings.zenRailAutoHide ? margin : 56;
 
       const clampedLeft = Math.min(
-        Math.max(margin, rawLeft - popupWidth / 2),
-        Math.max(margin, window.innerWidth - popupWidth - margin)
+        Math.max(minLeft, rawLeft - popupWidth / 2),
+        Math.max(minLeft, window.innerWidth - popupWidth - margin)
       );
       const clampedTop =
-        rawTop + popupEstHeight > window.innerHeight - margin
-          ? Math.max(margin, rect.top - popupEstHeight - 10)
+        rawTop + popupMaxHeight > window.innerHeight - margin
+          ? Math.max(margin, anchorTop - popupMaxHeight - 10)
           : Math.max(margin, rawTop);
 
       setFootnotePopup({
@@ -1508,7 +1757,59 @@ export function ReflowableReader({
         left: clampedLeft,
       });
     },
-    [chapterIndex, chapterPayload, manifest, resolveHrefTarget, sanitized.footnotes]
+    [
+      book.id,
+      chapterIndex,
+      chapterPayload,
+      manifest,
+      resolveHrefTarget,
+      sanitized.footnotes,
+      settings.zenRailAutoHide,
+    ]
+  );
+
+  const navigateInternalHref = useCallback(
+    (internalHref: string) => {
+      const resolved = resolveHrefTarget(internalHref);
+      if (!resolved) return;
+      footnoteReqIdRef.current += 1;
+      setFootnotePopup(null);
+      pendingPositionRef.current = resolved.fragment
+        ? { kind: "fragment", id: resolved.fragment }
+        : { kind: "start" };
+      if (resolved.chapterIndex !== chapterIndex) {
+        setSuppressTransformTransition(true);
+        setChapterIndex(resolved.chapterIndex);
+      } else {
+        scheduleInstantReposition();
+      }
+    },
+    [chapterIndex, resolveHrefTarget, scheduleInstantReposition]
+  );
+
+  const handleFootnoteBodyClick = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      const target = event.target as HTMLElement | null;
+      const anchor = target?.closest("a") as HTMLAnchorElement | null;
+      if (!anchor) return;
+      event.preventDefault();
+
+      if (anchor.hasAttribute("data-external-url")) {
+        return;
+      }
+
+      const internalHref = anchor.getAttribute("data-olive-internal-href");
+      const rawHref = anchor.getAttribute("href") ?? "";
+      if (internalHref && !internalHref.startsWith("#")) {
+        navigateInternalHref(internalHref);
+        return;
+      }
+      if (rawHref.startsWith("#") || internalHref?.startsWith("#")) {
+        footnoteReqIdRef.current += 1;
+        setFootnotePopup(null);
+      }
+    },
+    [navigateInternalHref]
   );
 
   const handleProseClick = useCallback(
@@ -1530,95 +1831,37 @@ export function ReflowableReader({
           return;
         }
 
-        // Internal book link navigation.
+        // Internal book link navigation (already resolved relative to archive root by sanitizer).
         const internalHref = anchor.getAttribute("data-olive-internal-href");
-        if (internalHref && chapterPayload) {
-          const normalizedHref = internalHref.startsWith("#")
-            ? internalHref
-            : resolveRelativeBookPath(chapterPayload.href, internalHref) ?? internalHref;
-          const resolved = resolveHrefTarget(normalizedHref);
-          if (resolved) {
-            pendingPositionRef.current = resolved.fragment
-              ? { kind: "fragment", id: resolved.fragment }
-              : { kind: "start" };
-            if (resolved.chapterIndex !== chapterIndex) {
-              setChapterIndex(resolved.chapterIndex);
-            } else {
-              repositionToPending();
-            }
-          }
+        if (internalHref) {
+          navigateInternalHref(internalHref);
         }
         return;
       }
 
       // Close active footnote popup when clicking elsewhere on the page.
       if (footnotePopup) {
+        footnoteReqIdRef.current += 1;
         setFootnotePopup(null);
       }
     },
-    [
-      chapterIndex,
-      chapterPayload,
-      footnotePopup,
-      openFootnoteFromAnchor,
-      repositionToPending,
-      resolveHrefTarget,
-    ]
+    [footnotePopup, navigateInternalHref, openFootnoteFromAnchor]
   );
-
-  // Emit structured text selection (`{ word, quote, anchor, rect }`) for dictionary & highlights.
-  const handleProseMouseUp = useCallback(() => {
-    if (!onTextSelect) return;
-    const colEl = columnsRef.current;
-    if (!colEl) return;
-
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
-      onTextSelect(null);
-      return;
-    }
-
-    const range = sel.getRangeAt(0);
-    if (!colEl.contains(range.commonAncestorContainer)) {
-      return;
-    }
-
-    const quote = sel.toString().replace(/\s+/g, " ").trim();
-    if (!quote) {
-      onTextSelect(null);
-      return;
-    }
-
-    const rect = range.getBoundingClientRect();
-    const charOffset = findDomCharOffset(colEl, range.startContainer, range.startOffset);
-    const anchor = formatAnchor(chapterIndex, charOffset);
-    const word = extractPrimaryWord(quote);
-
-    onTextSelect({
-      word,
-      quote,
-      anchor,
-      chapterIndex,
-      rect: {
-        top: rect.top,
-        left: rect.left,
-        right: rect.right,
-        bottom: rect.bottom,
-        width: rect.width,
-        height: rect.height,
-      },
-    });
-  }, [chapterIndex, onTextSelect]);
 
   // Continuous scroll progress tracking.
   const handleScrollCanvas = useCallback(() => {
+    if (footnotePopupRef.current) {
+      footnoteReqIdRef.current += 1;
+      setFootnotePopup(null);
+    }
     if (metrics.effectiveLayout !== "scroll" || !manifest || !chapterPayload) {
       return;
     }
     const scroller = scrollContainerRef.current;
     if (!scroller) return;
-    const maxScroll = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
-    const frac = Math.min(1, Math.max(0, scroller.scrollTop / maxScroll));
+    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const frac = maxScroll > 0 ? Math.min(1, Math.max(0, scroller.scrollTop / maxScroll)) : 1;
+    currentScrollFractionRef.current = frac;
     setScrollFraction(frac);
     const offset = Math.floor(frac * sanitized.plainText.length);
     currentCharOffsetRef.current = offset;
@@ -1632,7 +1875,7 @@ export function ReflowableReader({
       bookId: manifest.bookId,
       chapterIndex,
       chapterCount: manifest.chapters.length,
-      chapterTitle: chapterPayload.title,
+      chapterTitle: displayChapterTitle || chapterPayload.title,
       spreadIndex: 0,
       totalSpreads: 1,
       progressPercent: overall,
@@ -1642,6 +1885,7 @@ export function ReflowableReader({
     chapterIndex,
     chapterPayload,
     chapterWeights,
+    displayChapterTitle,
     manifest,
     metrics.effectiveLayout,
     onProgressChange,
@@ -1703,6 +1947,7 @@ export function ReflowableReader({
         setSpreadIndex(target.spreadIndex);
       } else {
         pendingPositionRef.current = { kind: "spread", index: target.spreadIndex };
+        setSuppressTransformTransition(true);
         setSpreadIndex(target.spreadIndex);
         setChapterIndex(target.chapterIndex);
       }
@@ -1736,7 +1981,7 @@ export function ReflowableReader({
 
   const proseTypographyStyle = useMemo(
     () => ({
-      fontFamily: `"${settings.fontFamily}", var(--font-serif)`,
+      fontFamily: `${formatCssFontFamily(settings.fontFamily)}, var(--font-serif)`,
       fontSize: `${settings.fontSize}px`,
       lineHeight: settings.lineHeight,
     }),
@@ -1760,19 +2005,43 @@ export function ReflowableReader({
     };
   }, [metrics, proseTypographyStyle, translateX]);
 
+  const showLoadingOverlay =
+    !errorMsg &&
+    (loadingManifest || loadingChapter || (chapterCount > 0 && !isContentRevealed));
+  const loadingOverlayLabel = initialLoadRef.current
+    ? "Opening book..."
+    : "Loading chapter...";
+
   return (
     <div
       className={`reflow-reader is-${metrics.effectiveLayout}`}
       data-book-format={book.format}
     >
-      <div className="reflow-stage-area">
+      <div
+        className={`reflow-stage-area ${
+          metrics.effectiveLayout === "scroll" ? "is-scroll" : ""
+        }`}
+      >
+        {metrics.effectiveLayout !== "scroll" && (
+          <button
+            type="button"
+            className="reflow-outer-turn reflow-outer-turn-left"
+            onClick={goPrev}
+            disabled={!canGoPrev || showLoadingOverlay}
+            aria-label="Previous page"
+            tabIndex={-1}
+          />
+        )}
+
         <article
           className={`reflow-book-sheet is-${requestedLayout}`}
           aria-label={bookDisplayTitle}
         >
           {/* Centered open-book headers with top-left & top-right exact page numbers (no total shown) */}
           <header
-            className={`reflow-running-header is-${metrics.effectiveLayout}`}
+            className={`reflow-running-header is-${metrics.effectiveLayout} ${
+              showLoadingOverlay ? "is-holding" : ""
+            }`}
           >
             {metrics.effectiveLayout === "spread" ? (
               <>
@@ -1815,80 +2084,119 @@ export function ReflowableReader({
             <div className="reflow-spine-crease" aria-hidden="true" />
           )}
 
+          {metrics.effectiveLayout !== "scroll" && !errorMsg && chapterCount > 0 && (
+            <button
+              type="button"
+              className="reflow-edge-turn reflow-edge-turn-left"
+              onClick={goPrev}
+              disabled={!canGoPrev || showLoadingOverlay}
+              aria-label="Previous page"
+              tabIndex={-1}
+            >
+              <ChevronLeft size={18} strokeWidth={1.6} aria-hidden="true" />
+            </button>
+          )}
+
           {/* Reading canvas slot measured by ResizeObserver */}
-          <div className="reflow-canvas-slot" ref={stageSlotRef}>
-            {loadingManifest ? (
-              <div className="reflow-state-message">Opening volume...</div>
-            ) : errorMsg ? (
+          <div className="reflow-canvas-slot" ref={setStageSlotEl}>
+            {errorMsg ? (
               <div className="reflow-state-message reflow-state-error">
                 <strong>Unable to open book</strong>
                 <span>{errorMsg}</span>
               </div>
-            ) : chapterCount === 0 ? (
+            ) : !loadingManifest && chapterCount === 0 ? (
               <div className="reflow-state-message">
                 This volume contains no readable chapters.
               </div>
-            ) : metrics.effectiveLayout === "scroll" ? (
-              <div
-                ref={scrollContainerRef}
-                className="reflow-scroll-canvas olive-scroll"
-                onScroll={handleScrollCanvas}
-              >
-                <div
-                  ref={columnsRef}
-                  className="reflow-prose reflow-scroll-prose"
-                  style={columnDynamicStyle}
-                  onClick={handleProseClick}
-                  onMouseUp={handleProseMouseUp}
-                  dangerouslySetInnerHTML={{ __html: sanitized.html }}
-                />
-              </div>
             ) : (
-              <div className="reflow-paginated-wrap">
-                {/* Unobtrusive side margin click zones for comfortable turning */}
-                <button
-                  type="button"
-                  className="reflow-edge-turn reflow-edge-turn-left"
-                  onClick={goPrev}
-                  disabled={!canGoPrev}
-                  aria-label="Previous page"
-                  tabIndex={-1}
-                />
-
-                <div
-                  ref={viewportRef}
-                  className="reflow-viewport"
-                  style={{
-                    width: `${metrics.viewportWidthPx}px`,
-                    height: `${metrics.viewportHeightPx}px`,
-                  }}
-                >
-                  {loadingChapter ? (
-                    <div className="reflow-state-message">Loading chapter...</div>
+              <>
+                {chapterPayload &&
+                chapterPayload.chapterIndex === chapterIndex &&
+                !loadingChapter ? (
+                  metrics.effectiveLayout === "scroll" ? (
+                    <div
+                      ref={scrollContainerRef}
+                      className={`reflow-scroll-canvas olive-scroll ${
+                        isContentRevealed ? "is-revealed" : "is-holding"
+                      }`}
+                      onScroll={handleScrollCanvas}
+                    >
+                      <div
+                        ref={columnsRef}
+                        className="reflow-prose reflow-scroll-prose"
+                        style={columnDynamicStyle}
+                        onClick={handleProseClick}
+                        dangerouslySetInnerHTML={{ __html: sanitized.html }}
+                      />
+                    </div>
                   ) : (
                     <div
-                      ref={columnsRef}
-                      className="reflow-prose reflow-columns"
-                      style={columnDynamicStyle}
-                      onClick={handleProseClick}
-                      onMouseUp={handleProseMouseUp}
-                      dangerouslySetInnerHTML={{ __html: sanitized.html }}
-                    />
-                  )}
-                </div>
+                      className={`reflow-paginated-wrap ${
+                        isContentRevealed ? "is-revealed" : "is-holding"
+                      }`}
+                    >
+                      <div
+                        ref={viewportRef}
+                        className="reflow-viewport"
+                        style={{
+                          width: `${metrics.viewportWidthPx}px`,
+                          height: `${metrics.viewportHeightPx}px`,
+                        }}
+                      >
+                        <div
+                          ref={columnsRef}
+                          className={`reflow-prose reflow-columns ${
+                            suppressTransformTransition ? "is-instant" : ""
+                          }`}
+                          style={columnDynamicStyle}
+                          onClick={handleProseClick}
+                          dangerouslySetInnerHTML={{ __html: sanitized.html }}
+                        />
+                      </div>
+                    </div>
+                  )
+                ) : null}
 
-                <button
-                  type="button"
-                  className="reflow-edge-turn reflow-edge-turn-right"
-                  onClick={goNext}
-                  disabled={!canGoNext}
-                  aria-label="Next page"
-                  tabIndex={-1}
-                />
-              </div>
+                <div
+                  className={`reflow-loading-overlay ${
+                    showLoadingOverlay ? "" : "is-hidden"
+                  }`}
+                  aria-live="polite"
+                  aria-hidden={!showLoadingOverlay}
+                >
+                  <span>{loadingOverlayLabel}</span>
+                  <div className="reflow-loading-bar" aria-hidden="true">
+                    <div className="reflow-loading-bar-fill" />
+                  </div>
+                </div>
+              </>
             )}
           </div>
+
+          {metrics.effectiveLayout !== "scroll" && !errorMsg && chapterCount > 0 && (
+            <button
+              type="button"
+              className="reflow-edge-turn reflow-edge-turn-right"
+              onClick={goNext}
+              disabled={!canGoNext || showLoadingOverlay}
+              aria-label="Next page"
+              tabIndex={-1}
+            >
+              <ChevronRight size={18} strokeWidth={1.6} aria-hidden="true" />
+            </button>
+          )}
         </article>
+
+        {metrics.effectiveLayout !== "scroll" && (
+          <button
+            type="button"
+            className="reflow-outer-turn reflow-outer-turn-right"
+            onClick={goNext}
+            disabled={!canGoNext || showLoadingOverlay}
+            aria-label="Next page"
+            tabIndex={-1}
+          />
+        )}
       </div>
 
       {/* Inline footnote popup overlay (never shifts or reflows reading text) */}
@@ -1918,6 +2226,7 @@ export function ReflowableReader({
           </div>
           <div
             className="reflow-footnote-body olive-scroll"
+            onClick={handleFootnoteBodyClick}
             dangerouslySetInnerHTML={{ __html: footnotePopup.html }}
           />
         </aside>
@@ -1977,7 +2286,7 @@ export function ReflowableReader({
           <div
             className="reflow-scrub-tooltip"
             style={{
-              left: `${Math.min(92, Math.max(8, scrubFraction * 100))}%`,
+              left: `clamp(128px, ${scrubFraction * 100}%, calc(100% - 128px))`,
             }}
           >
             <span className="reflow-scrub-page">Page {scrubPreview.targetPage}</span>
@@ -1994,7 +2303,7 @@ export function ReflowableReader({
                 displayedBarPercent !== null
                   ? `${Math.min(100, Math.max(0, displayedBarPercent))}%`
                   : "0%",
-              opacity: displayedBarPercent !== null ? 1 : 0,
+              opacity: !showLoadingOverlay && displayedBarPercent !== null ? 1 : 0,
             }}
           />
           {canScrub && displayedBarPercent !== null && (

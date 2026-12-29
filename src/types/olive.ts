@@ -24,7 +24,6 @@ export type PortableFolderTarget =
   | "books_category"
   | "data"
   | "fonts"
-  | "dictionaries"
   | "exports"
   | "logs";
 
@@ -36,7 +35,6 @@ export interface PortablePathsDto {
   settingsPath: string;
   coversDir: string;
   fontsDir: string;
-  dictionariesDir: string;
   logsDir: string;
   webviewDir: string;
   isDevMode: boolean;
@@ -52,7 +50,6 @@ export interface AppSettings {
   fontSize: number;
   lineHeight: number;
   zenRailAutoHide: boolean;
-  onlineDictionaryEnabled: boolean;
   shortcuts: Record<string, string>;
 }
 
@@ -244,17 +241,6 @@ export interface BookmarkDto {
   createdAt: string;
 }
 
-export interface HighlightDto {
-  id: number;
-  bookId: number;
-  color: string;
-  quote: string;
-  note: string | null;
-  anchor: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
 export interface ReadingSessionDto {
   id: number;
   bookId: number;
@@ -325,7 +311,6 @@ export interface ExportAnnotationsResult {
   format: string;
   content: string;
   bookmarkCount: number;
-  highlightCount: number;
 }
 
 export const THEME_OPTIONS: ReadonlyArray<{
@@ -390,7 +375,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   fontSize: 18,
   lineHeight: 1.65,
   zenRailAutoHide: false,
-  onlineDictionaryEnabled: false,
   shortcuts: {
     openSearch: "Ctrl+F",
     openSettings: "Ctrl+,",

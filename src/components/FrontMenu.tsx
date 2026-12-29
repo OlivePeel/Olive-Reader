@@ -48,6 +48,7 @@ interface FrontMenuProps {
   paths: PortablePathsDto | null;
   categories: CategorySummary[];
   books: BookListItem[];
+  continueReadingBooks: BookListItem[];
   lastActiveBook: BookListItem | null;
   seriesList: SeriesSummary[];
   shelves: ShelfSummary[];
@@ -55,17 +56,20 @@ interface FrontMenuProps {
   activeShelfId: number | null;
   selectedSeries: SeriesSummary | null;
   searchQuery: string;
+  searchShortcutLabel?: string;
   sortMode: SortMode;
   viewMode: ViewMode;
   libraryCardSize: LibraryCardSize;
   isScanning: boolean;
   lastScan: ScanSummary | null;
   coverVersion: number;
+  seriesDataVersion?: number;
   searchInputRef: RefObject<HTMLInputElement | null>;
   onSelectCategory: (slug: string) => void;
   onSelectShelf: (shelfId: number | null) => void;
   onCreateShelf: (name: string) => Promise<void>;
   onDeleteShelf: (shelfId: number) => Promise<void>;
+  onRequestDeleteShelf: (shelf: ShelfSummary) => void;
   onManageShelfBooks: (shelf: ShelfSummary) => void;
   onAddBookToShelf: (shelfId: number, bookId: number) => Promise<void>;
   onOpenContextMenu: (
@@ -95,6 +99,7 @@ export function FrontMenu({
   paths,
   categories,
   books,
+  continueReadingBooks,
   lastActiveBook,
   seriesList,
   shelves,
@@ -102,17 +107,20 @@ export function FrontMenu({
   activeShelfId,
   selectedSeries,
   searchQuery,
+  searchShortcutLabel = "Ctrl+F",
   sortMode,
   viewMode,
   libraryCardSize,
   isScanning,
   lastScan,
   coverVersion,
+  seriesDataVersion,
   searchInputRef,
   onSelectCategory,
   onSelectShelf,
   onCreateShelf,
   onDeleteShelf,
+  onRequestDeleteShelf,
   onManageShelfBooks,
   onAddBookToShelf,
   onOpenContextMenu,
@@ -140,6 +148,7 @@ export function FrontMenu({
   const [addingShelf, setAddingShelf] = useState(false);
   const [newShelfName, setNewShelfName] = useState("");
   const [creatingShelf, setCreatingShelf] = useState(false);
+  const [shelfError, setShelfError] = useState<string | null>(null);
   const [confirmDeleteShelfId, setConfirmDeleteShelfId] = useState<number | null>(
     null
   );
@@ -206,11 +215,7 @@ export function FrontMenu({
   };
 
   const totalCount = categories.reduce((sum, c) => sum + c.bookCount, 0);
-  const continueItems = books.filter(
-    (b) =>
-      b.readingStatus !== "completed" &&
-      (b.readingStatus === "reading" || b.progressPercent > 0)
-  );
+  const continueItems = continueReadingBooks;
 
   const activeShelf =
     activeShelfId !== null
@@ -244,10 +249,13 @@ export function FrontMenu({
     const clean = newShelfName.trim();
     if (!clean || creatingShelf) return;
     setCreatingShelf(true);
+    setShelfError(null);
     try {
       await onCreateShelf(clean);
       setNewShelfName("");
       setAddingShelf(false);
+    } catch (err) {
+      setShelfError(err instanceof Error ? err.message : String(err));
     } finally {
       setCreatingShelf(false);
     }
@@ -400,29 +408,43 @@ export function FrontMenu({
           </div>
 
           {addingShelf && (
-            <form
-              className="shelf-add-form"
-              onSubmit={(e) => void handleShelfSubmit(e)}
-            >
-              <input
-                ref={newShelfInputRef}
-                type="text"
-                className="shelf-add-input"
-                placeholder="Shelf name..."
-                aria-label="New shelf name"
-                value={newShelfName}
-                onChange={(e) => setNewShelfName(e.target.value)}
-                autoFocus
-              />
-              <button
-                type="submit"
-                className="btn btn-primary"
-                style={{ height: 28, padding: "0 8px", fontSize: 11 }}
-                disabled={creatingShelf || !newShelfName.trim()}
+            <>
+              <form
+                className="shelf-add-form"
+                onSubmit={(e) => void handleShelfSubmit(e)}
               >
-                Add
-              </button>
-            </form>
+                <input
+                  ref={newShelfInputRef}
+                  type="text"
+                  className="shelf-add-input"
+                  placeholder="Shelf name..."
+                  aria-label="New shelf name"
+                  value={newShelfName}
+                  onChange={(e) => {
+                    setNewShelfName(e.target.value);
+                    if (shelfError) setShelfError(null);
+                  }}
+                  autoFocus
+                />
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  style={{ height: 28, padding: "0 8px", fontSize: 11 }}
+                  disabled={creatingShelf || !newShelfName.trim()}
+                >
+                  Add
+                </button>
+              </form>
+              {shelfError && (
+                <div
+                  className="desk-meta"
+                  role="alert"
+                  style={{ margin: "0 14px 6px", fontSize: 11 }}
+                >
+                  {shelfError}
+                </div>
+              )}
+            </>
           )}
 
           {shelves.length === 0 ? (
@@ -570,7 +592,7 @@ export function FrontMenu({
               ref={searchInputRef}
               type="search"
               className="search-input"
-              placeholder="Search titles, authors, series, tags, or notes (Ctrl+F)"
+              placeholder={`Search titles, authors, series, or tags (${searchShortcutLabel})`}
               aria-label="Search library"
               value={searchQuery}
               onChange={(e) => {
@@ -717,6 +739,7 @@ export function FrontMenu({
               series={selectedSeries}
               viewMode={viewMode}
               coverVersion={coverVersion}
+              dataVersion={seriesDataVersion}
               onBack={() => onSelectSeries(null)}
               onOpenBook={onOpenBook}
               onEditBook={onEditBook}
@@ -754,7 +777,7 @@ export function FrontMenu({
                         type="button"
                         className="btn"
                         style={{ height: 28, padding: "0 10px", fontSize: 12 }}
-                        onClick={() => setConfirmDeleteShelfId(activeShelf.id)}
+                        onClick={() => onRequestDeleteShelf(activeShelf)}
                       >
                         <Trash2
                           size={13}
@@ -957,7 +980,7 @@ export function FrontMenu({
                         strokeWidth={1.75}
                         aria-hidden="true"
                       />
-                      Import Files
+                      Import or Link Folder
                     </button>
                     <button
                       type="button"
@@ -984,18 +1007,6 @@ export function FrontMenu({
                       />
                       Rescan Library
                     </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => onOpenImport()}
-                    >
-                      <FolderInput
-                        size={15}
-                        strokeWidth={1.75}
-                        aria-hidden="true"
-                      />
-                      Import or Link Folder
-                    </button>
                   </div>
                 </section>
               ) : books.length === 0 ? (
@@ -1019,7 +1030,7 @@ export function FrontMenu({
                       <button
                         type="button"
                         className="btn"
-                        onClick={() => setConfirmDeleteShelfId(activeShelf.id)}
+                        onClick={() => onRequestDeleteShelf(activeShelf)}
                       >
                         <Trash2
                           size={14}

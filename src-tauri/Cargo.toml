@@ -1,6 +1,6 @@
 [package]
 name = "olive-reader"
-version = "1.1.0"
+version = "1.2.0"
 description = "All-in-one portable desktop reader for books, light novels, manga, comics, and documents."
 authors = ["OlivePeel"]
 edition = "2021"
@@ -31,7 +31,6 @@ imagesize = "0.13"
 sevenz-rust = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 base64 = "0.22"
-ureq = { version = "2", features = ["json"] }
 rfd = "0.15"
 
 [dev-dependencies]

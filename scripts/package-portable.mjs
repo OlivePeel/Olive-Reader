@@ -23,7 +23,6 @@ const categories = ["Books", "Light Novels", "Manga", "Comics", "Documents"];
 const dataDirs = [
   "cache/covers",
   "fonts",
-  "dictionaries",
   "logs",
   "webview",
 ];
@@ -47,7 +46,7 @@ const readmeNote = [
   "using the matching category subfolder (or add your own top-level folder).",
   "",
   "All settings, reading progress, SQLite database, cover cache, fonts,",
-  "dictionaries, logs, and WebView2 state are stored inside ./data/.",
+  "logs, and WebView2 state are stored inside ./data/.",
   "",
   "You can move this entire folder to any location or USB drive on Windows 10/11.",
   "",

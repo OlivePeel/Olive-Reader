@@ -55,6 +55,7 @@ export interface MangaPagePayloadDto {
 export type SpreadReason =
   | "pair"
   | "cover"
+  | "before-cover"
   | "wide"
   | "before-wide"
   | "trailing"
@@ -264,7 +265,7 @@ export function planMangaSpreads(
         visualPages: [current],
         isSolo: true,
         isWideSplash: false,
-        reason: "cover",
+        reason: "before-cover",
         startPageIndex: current.index,
         endPageIndex: current.index,
       });
