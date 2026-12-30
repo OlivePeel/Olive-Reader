@@ -11,6 +11,7 @@ use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 use thiserror::Error;
 use walkdir::WalkDir;
@@ -24,6 +25,8 @@ pub enum ScanError {
     Db(#[from] rusqlite::Error),
     #[error("portable path error during scan: {0}")]
     Path(#[from] crate::portable::PortableError),
+    #[error("database lock poisoned during scan")]
+    LockPoisoned,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -150,6 +153,516 @@ pub fn scan_library(paths: &PortablePaths, conn: &Connection) -> Result<ScanSumm
         categories_found: counters.categories_found,
         added_book_ids: counters.added_book_ids,
     })
+}
+
+/// Lock-friendly variant of `scan_library` that performs directory traversal, fingerprinting,
+/// hashing, archive metadata extraction, and cover thumbnail generation OUTSIDE the SQLite
+/// mutex, locking only briefly per DB read/write so UI commands stay responsive during large scans.
+pub fn scan_library_with_mutex(
+    paths: &PortablePaths,
+    db: &Mutex<Connection>,
+) -> Result<ScanSummary, ScanError> {
+    let mut counters = ScanCounters::default();
+
+    let sources = {
+        let guard = db.lock().map_err(|_| ScanError::LockPoisoned)?;
+        list_library_sources(&guard)?
+    };
+    let all_source_keys: Vec<String> = sources
+        .iter()
+        .map(|s| normalize_path_key(Path::new(&s.root_path)))
+        .collect();
+
+    // 1. Built-in portable `./library/` folder.
+    scan_root_tree_with_mutex(
+        paths,
+        db,
+        None,
+        &paths.library_dir,
+        "root",
+        None,
+        &all_source_keys,
+        &mut counters,
+    )?;
+
+    // 2. Enabled linked external folders and files.
+    for source in sources {
+        if !source.enabled {
+            continue;
+        }
+        let source_root = Path::new(&source.root_path);
+        if source.mode == "file" {
+            if !source_root.is_file() {
+                logging::warn(&format!(
+                    "Skipping unavailable linked file '{}' ({})",
+                    source.label, source.root_path
+                ));
+                continue;
+            }
+            scan_single_linked_file_with_mutex(
+                paths,
+                db,
+                source.id,
+                source_root,
+                source.category_folder.as_deref().unwrap_or("Books"),
+                &mut counters,
+            )?;
+            continue;
+        }
+
+        if !source_root.is_dir() {
+            logging::warn(&format!(
+                "Skipping unavailable linked folder '{}' ({})",
+                source.label, source.root_path
+            ));
+            continue;
+        }
+        let forced_category = if source.mode == "category" {
+            source.category_folder.as_deref()
+        } else {
+            None
+        };
+        scan_root_tree_with_mutex(
+            paths,
+            db,
+            Some(source.id),
+            source_root,
+            &source.mode,
+            forced_category,
+            &all_source_keys,
+            &mut counters,
+        )?;
+    }
+
+    Ok(ScanSummary {
+        added: counters.added,
+        updated: counters.updated,
+        unchanged: counters.unchanged,
+        missing: counters.missing,
+        total: counters.total,
+        categories_found: counters.categories_found,
+        added_book_ids: counters.added_book_ids,
+    })
+}
+
+fn scan_single_linked_file_with_mutex(
+    paths: &PortablePaths,
+    db: &Mutex<Connection>,
+    source_id: i64,
+    file_path: &Path,
+    category_folder: &str,
+    counters: &mut ScanCounters,
+) -> Result<(), ScanError> {
+    let Some(ext) = file_path.extension().and_then(|e| e.to_str()) else {
+        return Ok(());
+    };
+    let Some(format) = FormatKind::from_extension(ext) else {
+        logging::warn(&format!(
+            "Skipping unsupported linked file format: {}",
+            file_path.display()
+        ));
+        return Ok(());
+    };
+    let file_name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("book");
+    let stored_rel = format!("linked/{source_id}/{file_name}");
+    let (file_size, mtime_ms) = file_fingerprint(file_path);
+
+    let unchanged_hit = {
+        let guard = db.lock().map_err(|_| ScanError::LockPoisoned)?;
+        if let Some((_id, old_size, old_mtime, old_missing, old_cover)) =
+            get_book_scan_fingerprint(&guard, &stored_rel)?
+        {
+            if old_missing == 0
+                && old_size == file_size
+                && old_mtime == mtime_ms
+                && mtime_ms > 0
+                && has_cover_on_disk(paths, &old_cover)
+            {
+                let _ = mark_missing_for_source_except(&guard, Some(source_id), &[stored_rel.clone()]);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+
+    if unchanged_hit {
+        counters.unchanged += 1;
+        counters.total += 1;
+        return Ok(());
+    }
+
+    let title = clean_title_from_stem(
+        file_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled"),
+    );
+    let (_size, content_hash) = hash_file_partial(file_path);
+
+    let (book_id, outcome, missing) = {
+        let guard = db.lock().map_err(|_| ScanError::LockPoisoned)?;
+        let (bid, out) = upsert_scanned_book_with_source(
+            &guard,
+            &ScannedBookInput {
+                title,
+                author: None,
+                series_name: None,
+                category_folder: category_folder.to_string(),
+                format: format.as_str().to_string(),
+                relative_path: stored_rel.clone(),
+                is_folder: false,
+                file_size,
+                content_hash,
+            },
+            Some(source_id),
+            mtime_ms,
+        )?;
+        let miss = mark_missing_for_source_except(&guard, Some(source_id), &[stored_rel])?;
+        (bid, out, miss)
+    };
+
+    let _ = crate::library::metadata::enrich_book_metadata_and_cover_with_mutex(
+        paths,
+        db,
+        book_id,
+        file_path,
+        format.as_str(),
+        false,
+    );
+
+    match outcome {
+        UpsertOutcome::Added => {
+            counters.added += 1;
+            counters.added_book_ids.push(book_id);
+        }
+        UpsertOutcome::Updated => {
+            crate::commands::book::evict_reflowable_cache(book_id);
+            crate::protocol::cache::shared_resource_cache().invalidate_book(book_id);
+            counters.updated += 1;
+        }
+    }
+    counters.missing += missing;
+    counters.total += 1;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_root_tree_with_mutex(
+    paths: &PortablePaths,
+    db: &Mutex<Connection>,
+    source_id: Option<i64>,
+    root_dir: &Path,
+    mode: &str,
+    forced_category: Option<&str>,
+    all_source_keys: &[String],
+    counters: &mut ScanCounters,
+) -> Result<(), ScanError> {
+    let self_key = normalize_path_key(root_dir);
+    let self_prefix = format!("{self_key}/");
+    let pruned_keys: Vec<&str> = all_source_keys
+        .iter()
+        .map(String::as_str)
+        .filter(|other| *other != self_key && other.starts_with(&self_prefix))
+        .collect();
+
+    if let Some(sid) = source_id {
+        if is_image_chapter_folder(root_dir) {
+            let stored_rel = format!("linked/{sid}/.");
+            let (file_size, mtime_ms) = folder_fingerprint(root_dir);
+
+            let unchanged_hit = {
+                let guard = db.lock().map_err(|_| ScanError::LockPoisoned)?;
+                if let Some((_id, old_size, old_mtime, old_missing, old_cover)) =
+                    get_book_scan_fingerprint(&guard, &stored_rel)?
+                {
+                    if old_missing == 0
+                        && old_size == file_size
+                        && old_mtime == mtime_ms
+                        && mtime_ms > 0
+                        && has_cover_on_disk(paths, &old_cover)
+                    {
+                        let _ = mark_missing_for_source_except(&guard, Some(sid), &[stored_rel.clone()]);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+
+            if unchanged_hit {
+                counters.unchanged += 1;
+                counters.total += 1;
+                return Ok(());
+            }
+
+            let title = clean_title_from_stem(
+                root_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Untitled Chapter"),
+            );
+            let (_size, content_hash) = hash_image_folder(root_dir);
+            let category_folder = forced_category.unwrap_or("Manga").to_string();
+
+            let (book_id, outcome, missing) = {
+                let guard = db.lock().map_err(|_| ScanError::LockPoisoned)?;
+                let (bid, out) = upsert_scanned_book_with_source(
+                    &guard,
+                    &ScannedBookInput {
+                        title,
+                        author: None,
+                        series_name: None,
+                        category_folder,
+                        format: FormatKind::ImageFolder.as_str().to_string(),
+                        relative_path: stored_rel.clone(),
+                        is_folder: true,
+                        file_size,
+                        content_hash,
+                    },
+                    Some(sid),
+                    mtime_ms,
+                )?;
+                let miss = mark_missing_for_source_except(&guard, Some(sid), &[stored_rel])?;
+                (bid, out, miss)
+            };
+
+            let _ = crate::library::metadata::enrich_book_metadata_and_cover_with_mutex(
+                paths,
+                db,
+                book_id,
+                root_dir,
+                FormatKind::ImageFolder.as_str(),
+                true,
+            );
+
+            match outcome {
+                UpsertOutcome::Added => {
+                    counters.added += 1;
+                    counters.added_book_ids.push(book_id);
+                }
+                UpsertOutcome::Updated => {
+                    crate::commands::book::evict_reflowable_cache(book_id);
+                    crate::protocol::cache::shared_resource_cache().invalidate_book(book_id);
+                    counters.updated += 1;
+                }
+            }
+            counters.missing += missing;
+            counters.total += 1;
+            return Ok(());
+        }
+    }
+
+    if mode == "root" {
+        let mut category_names: Vec<String> = Vec::new();
+        if let Ok(entries) = fs::read_dir(root_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        if !name.starts_with('.') {
+                            let child_key = normalize_path_key(&path);
+                            if pruned_keys.contains(&child_key.as_str()) {
+                                continue;
+                            }
+                            category_names.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if !category_names.is_empty() {
+            let guard = db.lock().map_err(|_| ScanError::LockPoisoned)?;
+            for name in category_names {
+                ensure_category(&guard, &name)?;
+                counters.categories_found += 1;
+            }
+        }
+    }
+
+    struct DiscoveredItem {
+        path: PathBuf,
+        local_rel: String,
+        stored_rel: String,
+        is_folder: bool,
+        format: FormatKind,
+    }
+
+    let mut discovered: Vec<DiscoveredItem> = Vec::new();
+    let mut seen_paths: Vec<String> = Vec::new();
+
+    for entry in WalkDir::new(root_dir)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if is_hidden(e.path()) {
+                return false;
+            }
+            if !pruned_keys.is_empty() {
+                let key = normalize_path_key(e.path());
+                if pruned_keys.contains(&key.as_str()) {
+                    return false;
+                }
+            }
+            true
+        })
+        .flatten()
+    {
+        let path = entry.path();
+
+        if path.is_dir() {
+            if is_image_chapter_folder(path) {
+                let local_rel = to_relative_under_root(root_dir, path)?;
+                let stored_rel = match source_id {
+                    Some(sid) => format!("linked/{sid}/{local_rel}"),
+                    None => local_rel.clone(),
+                };
+                seen_paths.push(stored_rel.clone());
+                discovered.push(DiscoveredItem {
+                    path: path.to_path_buf(),
+                    local_rel,
+                    stored_rel,
+                    is_folder: true,
+                    format: FormatKind::ImageFolder,
+                });
+            }
+            continue;
+        }
+
+        if !path.is_file() {
+            continue;
+        }
+
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let Some(format) = FormatKind::from_extension(ext) else {
+            continue;
+        };
+
+        let local_rel = to_relative_under_root(root_dir, path)?;
+        let stored_rel = match source_id {
+            Some(sid) => format!("linked/{sid}/{local_rel}"),
+            None => local_rel.clone(),
+        };
+        seen_paths.push(stored_rel.clone());
+        discovered.push(DiscoveredItem {
+            path: path.to_path_buf(),
+            local_rel,
+            stored_rel,
+            is_folder: false,
+            format,
+        });
+    }
+
+    let missing = {
+        let guard = db.lock().map_err(|_| ScanError::LockPoisoned)?;
+        mark_missing_for_source_except(&guard, source_id, &seen_paths)?
+    };
+    counters.missing += missing;
+
+    for item in discovered {
+        let (file_size, mtime_ms) = if item.is_folder {
+            folder_fingerprint(&item.path)
+        } else {
+            file_fingerprint(&item.path)
+        };
+
+        let unchanged_hit = {
+            let guard = db.lock().map_err(|_| ScanError::LockPoisoned)?;
+            if let Some((_id, old_size, old_mtime, old_missing, old_cover)) =
+                get_book_scan_fingerprint(&guard, &item.stored_rel)?
+            {
+                old_missing == 0
+                    && old_size == file_size
+                    && old_mtime == mtime_ms
+                    && mtime_ms > 0
+                    && has_cover_on_disk(paths, &old_cover)
+            } else {
+                false
+            }
+        };
+
+        if unchanged_hit {
+            counters.unchanged += 1;
+            continue;
+        }
+
+        let (category_folder, series_name) =
+            parse_hierarchy_for_mode(&item.local_rel, item.is_folder, forced_category);
+        let title = if item.is_folder {
+            clean_title_from_stem(
+                item.path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Untitled Chapter"),
+            )
+        } else {
+            clean_title_from_stem(
+                item.path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Untitled"),
+            )
+        };
+        let (_size, content_hash) = if item.is_folder {
+            hash_image_folder(&item.path)
+        } else {
+            hash_file_partial(&item.path)
+        };
+
+        let (book_id, outcome) = {
+            let guard = db.lock().map_err(|_| ScanError::LockPoisoned)?;
+            upsert_scanned_book_with_source(
+                &guard,
+                &ScannedBookInput {
+                    title,
+                    author: None,
+                    series_name,
+                    category_folder,
+                    format: item.format.as_str().to_string(),
+                    relative_path: item.stored_rel,
+                    is_folder: item.is_folder,
+                    file_size,
+                    content_hash,
+                },
+                source_id,
+                mtime_ms,
+            )?
+        };
+
+        let _ = crate::library::metadata::enrich_book_metadata_and_cover_with_mutex(
+            paths,
+            db,
+            book_id,
+            &item.path,
+            item.format.as_str(),
+            item.is_folder,
+        );
+
+        match outcome {
+            UpsertOutcome::Added => {
+                counters.added += 1;
+                counters.added_book_ids.push(book_id);
+            }
+            UpsertOutcome::Updated => {
+                crate::commands::book::evict_reflowable_cache(book_id);
+                crate::protocol::cache::shared_resource_cache().invalidate_book(book_id);
+                counters.updated += 1;
+            }
+        }
+    }
+
+    counters.total += seen_paths.len();
+    Ok(())
 }
 
 fn has_cover_on_disk(paths: &PortablePaths, cover_cache_path: &Option<String>) -> bool {
@@ -1029,5 +1542,33 @@ mod tests {
         )
         .expect("resolve chapter dir");
         assert_eq!(resolved_ch, chapter_dir);
+    }
+
+    #[test]
+    fn scan_library_with_mutex_indexes_without_holding_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = PortablePaths::from_root(tmp.path().join("OliveReader"));
+        paths.ensure_directories().expect("dirs");
+
+        let series_dir = paths.library_dir.join("Manga").join("LockFree Series");
+        fs::create_dir_all(&series_dir).expect("series dir");
+        fs::write(series_dir.join("Ch 001.cbz"), b"fake cbz 1").expect("cbz 1");
+        let ch_dir = series_dir.join("Ch 002");
+        fs::create_dir_all(&ch_dir).expect("ch dir");
+        fs::write(ch_dir.join("001.png"), b"img1").expect("img1");
+        fs::write(paths.library_dir.join("Books").join("Sample.md"), b"# Sample").expect("md");
+
+        let conn = open_and_migrate(&paths.db_path).expect("db");
+        let db = Mutex::new(conn);
+
+        let first = scan_library_with_mutex(&paths, &db).expect("first scan");
+        assert_eq!(first.total, 3);
+        assert_eq!(first.added, 3);
+        assert_eq!(first.updated, 0);
+
+        let second = scan_library_with_mutex(&paths, &db).expect("second scan");
+        assert_eq!(second.total, 3);
+        assert_eq!(second.added, 0);
+        assert_eq!(second.unchanged, 3);
     }
 }

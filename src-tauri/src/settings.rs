@@ -28,6 +28,10 @@ pub struct AppSettings {
     pub font_size: f32,
     pub line_height: f32,
     pub zen_rail_auto_hide: bool,
+    pub suwayomi_mode: String,
+    pub suwayomi_url: String,
+    pub suwayomi_username: String,
+    pub suwayomi_password: String,
     pub shortcuts: BTreeMap<String, String>,
 }
 
@@ -49,12 +53,16 @@ impl Default for AppSettings {
             theme: "parchment-olive".to_string(),
             library_card_size: "medium".to_string(),
             book_layout: "spread".to_string(),
-            manga_direction: "rtl".to_string(),
+            manga_direction: "ltr".to_string(),
             manga_layout: "spread".to_string(),
             font_family: "Literata".to_string(),
             font_size: 18.0,
             line_height: 1.65,
             zen_rail_auto_hide: false,
+            suwayomi_mode: "bundled".to_string(),
+            suwayomi_url: String::new(),
+            suwayomi_username: String::new(),
+            suwayomi_password: String::new(),
             shortcuts,
         }
     }
@@ -77,7 +85,7 @@ impl AppSettings {
         };
         self.manga_direction = match self.manga_direction.as_str() {
             "rtl" | "ltr" => self.manga_direction,
-            _ => "rtl".to_string(),
+            _ => "ltr".to_string(),
         };
         self.manga_layout = match self.manga_layout.as_str() {
             "spread" | "single" | "webtoon" => self.manga_layout,
@@ -88,6 +96,12 @@ impl AppSettings {
         if self.font_family.trim().is_empty() {
             self.font_family = "Literata".to_string();
         }
+        self.suwayomi_mode = match self.suwayomi_mode.trim().to_ascii_lowercase().as_str() {
+            "external" => "external".to_string(),
+            _ => "bundled".to_string(),
+        };
+        self.suwayomi_url = self.suwayomi_url.trim().trim_end_matches('/').to_string();
+        self.suwayomi_username = self.suwayomi_username.trim().to_string();
         // Backfill secondary page-turn defaults for existing settings.json files
         // without overwriting explicit empty strings (which mean "Unbound").
         self.shortcuts
@@ -163,6 +177,7 @@ mod tests {
         assert_eq!(saved.library_card_size, "large");
         assert_eq!(saved.font_size, 32.0);
         assert_eq!(saved.line_height, 1.2);
+        assert_eq!(AppSettings::default().manga_direction, "ltr");
         assert!(path.exists());
 
         let loaded = AppSettings::load(&path);
@@ -230,5 +245,41 @@ mod tests {
             unbound.shortcuts.get("prevPageSecondary").map(String::as_str),
             Some("")
         );
+    }
+
+    #[test]
+    fn suwayomi_settings_round_trip_and_legacy_defaults() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.json");
+
+        // Legacy file without Suwayomi keys should load cleanly with empty defaults.
+        fs::write(&path, r#"{ "theme": "aged-sepia" }"#).expect("write legacy");
+        let legacy = AppSettings::load(&path);
+        assert_eq!(legacy.suwayomi_mode, "bundled");
+        assert_eq!(legacy.suwayomi_url, "");
+        assert_eq!(legacy.suwayomi_username, "");
+        assert_eq!(legacy.suwayomi_password, "");
+
+        let mut settings = legacy;
+        settings.suwayomi_mode = "external".to_string();
+        settings.suwayomi_url = "  http://127.0.0.1:4567///  ".to_string();
+        settings.suwayomi_username = "  reader  ".to_string();
+        settings.suwayomi_password = "secret".to_string();
+
+        let saved = settings.save_atomic(&path).expect("save_atomic");
+        assert_eq!(saved.suwayomi_mode, "external");
+        assert_eq!(saved.suwayomi_url, "http://127.0.0.1:4567");
+        assert_eq!(saved.suwayomi_username, "reader");
+        assert_eq!(saved.suwayomi_password, "secret");
+
+        let reloaded = AppSettings::load(&path);
+        assert_eq!(reloaded.suwayomi_mode, "external");
+        assert_eq!(reloaded.suwayomi_url, "http://127.0.0.1:4567");
+        assert_eq!(reloaded.suwayomi_username, "reader");
+        assert_eq!(reloaded.suwayomi_password, "secret");
+
+        let mut invalid = reloaded;
+        invalid.suwayomi_mode = "invalid-mode".to_string();
+        assert_eq!(invalid.sanitize().suwayomi_mode, "bundled");
     }
 }

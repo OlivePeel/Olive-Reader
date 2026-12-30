@@ -9,9 +9,10 @@ use crate::library::importer::{
     import_files_to_library, DeleteBookResult, ImportedFileResult,
 };
 use crate::library::metadata::{
-    enrich_book_metadata_and_cover, natural_cmp, save_cover_thumbnail,
+    enrich_book_metadata_and_cover, enrich_book_metadata_and_cover_with_mutex, natural_cmp,
+    save_cover_thumbnail,
 };
-use crate::library::scanner::{scan_library as run_scan, ScanSummary};
+use crate::library::scanner::{scan_library as run_scan, scan_library_with_mutex, ScanSummary};
 use crate::logging;
 use crate::portable::PortablePaths;
 use base64::Engine as _;
@@ -54,6 +55,8 @@ pub struct SeriesSummary {
     pub category_kind: String,
     pub description: Option<String>,
     pub cover_book_id: Option<i64>,
+    pub custom_cover_book_id: Option<i64>,
+    pub custom_cover_book_ids: Vec<i64>,
     pub book_count: i64,
     pub completed_count: i64,
     pub average_progress: f64,
@@ -81,16 +84,70 @@ pub async fn import_library_files(
     let paths = state.paths.clone();
     let db = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = db
-            .lock()
-            .map_err(|_| "database lock poisoned".to_string())?;
-        import_library_files_inner(
-            &paths,
-            &guard,
-            &file_paths,
-            &category_folder,
-            series_name.as_deref(),
-        )
+        let summary = {
+            let guard = db
+                .lock()
+                .map_err(|_| "database lock poisoned".to_string())?;
+            import_files_to_library(
+                &paths,
+                &guard,
+                &file_paths,
+                &category_folder,
+                series_name.as_deref(),
+            )
+            .map_err(|e| e.to_string())?
+        };
+
+        let scan = scan_library_with_mutex(&paths, &db).map_err(|e| e.to_string())?;
+
+        for item in &summary.imported {
+            let row: Option<(i64, String, i64)> = {
+                let guard = db
+                    .lock()
+                    .map_err(|_| "database lock poisoned".to_string())?;
+                guard
+                    .query_row(
+                        "SELECT id, format, is_folder FROM books WHERE relative_path = ?1",
+                        params![item.relative_path],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?
+            };
+
+            if let Some((book_id, format, is_folder_int)) = row {
+                if let Ok(abs_path) = paths.resolve_library_path(&item.relative_path) {
+                    if let Err(err) = enrich_book_metadata_and_cover_with_mutex(
+                        &paths,
+                        &db,
+                        book_id,
+                        &abs_path,
+                        &format,
+                        is_folder_int != 0,
+                    ) {
+                        logging::warn(&format!(
+                            "Metadata/cover enrichment skipped for {}: {}",
+                            item.relative_path, err
+                        ));
+                    }
+                }
+            }
+        }
+
+        logging::info(&format!(
+            "Imported {} file(s) into {} ({} skipped)",
+            summary.imported.len(),
+            summary.category_folder,
+            summary.skipped.len()
+        ));
+
+        Ok(ImportCommandResult {
+            imported: summary.imported,
+            skipped: summary.skipped,
+            category_folder: summary.category_folder,
+            series_name: summary.series_name,
+            scan,
+        })
     })
     .await
     .map_err(|e| format!("import task failed: {e}"))?
@@ -596,6 +653,98 @@ pub fn get_next_in_series(
     get_next_in_series_inner(&guard, book_id)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeriesMetadataDetailsDto {
+    pub series: SeriesSummary,
+    pub common_author: Option<String>,
+    pub has_mixed_authors: bool,
+    pub shelf_ids: Vec<i64>,
+    pub partial_shelf_ids: Vec<i64>,
+}
+
+#[tauri::command]
+pub fn get_series_metadata_details(
+    state: State<'_, AppState>,
+    series_id: i64,
+) -> Result<SeriesMetadataDetailsDto, String> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    get_series_metadata_details_inner(&guard, series_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub fn update_series_metadata(
+    state: State<'_, AppState>,
+    series_id: i64,
+    name: String,
+    category_slug: Option<String>,
+    author: Option<String>,
+    apply_author: bool,
+    description: Option<String>,
+    apply_description: bool,
+    reading_status: Option<String>,
+    add_tags: Option<Vec<String>>,
+    add_shelf_ids: Option<Vec<i64>>,
+    remove_shelf_ids: Option<Vec<i64>>,
+    cover_book_id: Option<i64>,
+    apply_cover_book_id: Option<bool>,
+    cover_book_ids: Option<Vec<i64>>,
+    apply_cover_book_ids: Option<bool>,
+) -> Result<SeriesSummary, String> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    update_series_metadata_inner(
+        &guard,
+        series_id,
+        &name,
+        category_slug.as_deref(),
+        author.as_deref(),
+        apply_author,
+        description.as_deref(),
+        apply_description,
+        reading_status.as_deref(),
+        add_tags.as_deref(),
+        add_shelf_ids.as_deref(),
+        remove_shelf_ids.as_deref(),
+        cover_book_id,
+        apply_cover_book_id.unwrap_or(false),
+        cover_book_ids.as_deref(),
+        apply_cover_book_ids.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+pub fn set_series_cover_book(
+    state: State<'_, AppState>,
+    series_id: i64,
+    book_id: Option<i64>,
+) -> Result<SeriesSummary, String> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    set_series_cover_book_inner(&guard, series_id, book_id)
+}
+
+#[tauri::command]
+pub fn set_series_cover_books(
+    state: State<'_, AppState>,
+    series_id: i64,
+    book_ids: Vec<i64>,
+) -> Result<SeriesSummary, String> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    set_series_cover_books_inner(&guard, series_id, &book_ids)
+}
+
 #[tauri::command]
 pub fn list_shelves(state: State<'_, AppState>) -> Result<Vec<ShelfSummary>, String> {
     let guard = state
@@ -998,6 +1147,120 @@ pub fn update_book_cover_inner(
     Ok(cache_file)
 }
 
+fn load_series_custom_cover_book_ids(
+    conn: &Connection,
+    series_id: i64,
+    legacy_cover_book_id: Option<i64>,
+) -> Result<(Option<i64>, Vec<i64>), String> {
+    let books = list_series_books_inner(conn, series_id)?;
+    let mut stmt = conn
+        .prepare("SELECT book_id FROM series_cover_books WHERE series_id = ?1")
+        .map_err(|e| e.to_string())?;
+    let selected_set: HashSet<i64> = stmt
+        .query_map(params![series_id], |r| r.get::<_, i64>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<HashSet<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    let mut ordered_selected: Vec<i64> = books
+        .iter()
+        .filter(|b| selected_set.contains(&b.id))
+        .map(|b| b.id)
+        .collect();
+
+    if ordered_selected.is_empty() {
+        if let Some(cid) = legacy_cover_book_id {
+            if books.iter().any(|b| b.id == cid) {
+                ordered_selected.push(cid);
+            }
+        }
+    }
+
+    let effective_cover_id = ordered_selected
+        .first()
+        .copied()
+        .or_else(|| books.iter().find(|b| b.has_cover).map(|b| b.id))
+        .or_else(|| books.first().map(|b| b.id));
+
+    Ok((effective_cover_id, ordered_selected))
+}
+
+fn replace_series_cover_books_raw(
+    conn: &Connection,
+    series_id: i64,
+    book_ids: &[i64],
+    now: &str,
+) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::new();
+    for &bid in book_ids {
+        if seen.insert(bid) {
+            let valid: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM books WHERE id = ?1 AND series_id = ?2 AND missing = 0",
+                    params![bid, series_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if valid.is_none() {
+                return Err("Selected thumbnail does not belong to this series.".to_string());
+            }
+            deduped.push(bid);
+        }
+    }
+
+    conn.execute(
+        "DELETE FROM series_cover_books WHERE series_id = ?1",
+        params![series_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    for &bid in &deduped {
+        conn.execute(
+            "INSERT OR IGNORE INTO series_cover_books (series_id, book_id, added_at)
+             VALUES (?1, ?2, ?3)",
+            params![series_id, bid, now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    conn.execute(
+        "UPDATE series SET cover_book_id = ?1 WHERE id = ?2",
+        params![deduped.first().copied(), series_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+pub fn set_series_cover_books_inner(
+    conn: &Connection,
+    series_id: i64,
+    book_ids: &[i64],
+) -> Result<SeriesSummary, String> {
+    let exists: Option<i64> = conn
+        .query_row("SELECT id FROM series WHERE id = ?1", params![series_id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if exists.is_none() {
+        return Err(format!("series not found: {series_id}"));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    replace_series_cover_books_raw(conn, series_id, book_ids, &now)?;
+    fetch_series_summary_inner(conn, series_id)
+}
+
+pub fn set_series_cover_book_inner(
+    conn: &Connection,
+    series_id: i64,
+    book_id: Option<i64>,
+) -> Result<SeriesSummary, String> {
+    let ids = book_id.map(|id| vec![id]).unwrap_or_default();
+    set_series_cover_books_inner(conn, series_id, &ids)
+}
+
 pub fn list_series_inner(
     conn: &Connection,
     category_slug: Option<&str>,
@@ -1015,17 +1278,7 @@ pub fn list_series_inner(
             c.slug,
             c.kind,
             s.description,
-            (
-                SELECT b2.id
-                FROM books b2
-                WHERE b2.series_id = s.id AND b2.missing = 0
-                ORDER BY
-                    CASE WHEN b2.cover_cache_path IS NOT NULL AND b2.cover_cache_path != '' THEN 0 ELSE 1 END ASC,
-                    CASE WHEN b2.volume_number IS NULL THEN 1 ELSE 0 END ASC,
-                    b2.volume_number ASC,
-                    LOWER(b2.title) ASC
-                LIMIT 1
-            ) AS cover_book_id,
+            s.cover_book_id,
             COUNT(b.id) AS book_count,
             COALESCE(SUM(CASE WHEN b.reading_status = 'completed' THEN 1 ELSE 0 END), 0) AS completed_count,
             COALESCE(AVG(b.progress_percent), 0.0) AS average_progress,
@@ -1045,17 +1298,7 @@ pub fn list_series_inner(
             c.slug,
             c.kind,
             s.description,
-            (
-                SELECT b2.id
-                FROM books b2
-                WHERE b2.series_id = s.id AND b2.missing = 0
-                ORDER BY
-                    CASE WHEN b2.cover_cache_path IS NOT NULL AND b2.cover_cache_path != '' THEN 0 ELSE 1 END ASC,
-                    CASE WHEN b2.volume_number IS NULL THEN 1 ELSE 0 END ASC,
-                    b2.volume_number ASC,
-                    LOWER(b2.title) ASC
-                LIMIT 1
-            ) AS cover_book_id,
+            s.cover_book_id,
             COUNT(b.id) AS book_count,
             COALESCE(SUM(CASE WHEN b.reading_status = 'completed' THEN 1 ELSE 0 END), 0) AS completed_count,
             COALESCE(AVG(b.progress_percent), 0.0) AS average_progress,
@@ -1069,6 +1312,7 @@ pub fn list_series_inner(
 
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     let map_row = |row: &rusqlite::Row<'_>| {
+        let custom_cover_book_id: Option<i64> = row.get(7)?;
         Ok(SeriesSummary {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -1077,7 +1321,9 @@ pub fn list_series_inner(
             category_slug: row.get(4)?,
             category_kind: row.get(5)?,
             description: row.get(6)?,
-            cover_book_id: row.get(7)?,
+            cover_book_id: None,
+            custom_cover_book_id,
+            custom_cover_book_ids: Vec::new(),
             book_count: row.get(8)?,
             completed_count: row.get(9)?,
             average_progress: row.get(10)?,
@@ -1085,7 +1331,7 @@ pub fn list_series_inner(
         })
     };
 
-    let rows = if let Some(slug) = filter_slug {
+    let mut rows = if let Some(slug) = filter_slug {
         stmt.query_map(params![slug], map_row)
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
@@ -1093,9 +1339,19 @@ pub fn list_series_inner(
         stmt.query_map([], map_row)
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
-    };
+    }
+    .map_err(|e| e.to_string())?;
+    drop(stmt);
 
-    rows.map_err(|e| e.to_string())
+    for summary in &mut rows {
+        let (effective, selected) =
+            load_series_custom_cover_book_ids(conn, summary.id, summary.custom_cover_book_id)?;
+        summary.cover_book_id = effective;
+        summary.custom_cover_book_id = selected.first().copied();
+        summary.custom_cover_book_ids = selected;
+    }
+
+    Ok(rows)
 }
 
 pub fn list_series_books_inner(
@@ -1145,10 +1401,10 @@ pub fn list_series_books_inner(
     Ok(books)
 }
 
-pub fn get_next_in_series_inner(
+pub fn get_adjacent_in_series_inner(
     conn: &Connection,
     book_id: i64,
-) -> Result<Option<BookListItem>, String> {
+) -> Result<(Option<BookListItem>, Option<BookListItem>), String> {
     let series_id: Option<i64> = conn
         .query_row(
             "SELECT series_id FROM books WHERE id = ?1 AND missing = 0",
@@ -1160,12 +1416,518 @@ pub fn get_next_in_series_inner(
         .flatten();
 
     let Some(sid) = series_id else {
-        return Ok(None);
+        return Ok((None, None));
     };
 
     let books = list_series_books_inner(conn, sid)?;
     let pos = books.iter().position(|b| b.id == book_id);
-    Ok(pos.and_then(|idx| books.get(idx + 1).cloned()))
+    let prev = pos.and_then(|idx| idx.checked_sub(1).and_then(|i| books.get(i).cloned()));
+    let next = pos.and_then(|idx| books.get(idx + 1).cloned());
+    Ok((prev, next))
+}
+
+pub fn get_next_in_series_inner(
+    conn: &Connection,
+    book_id: i64,
+) -> Result<Option<BookListItem>, String> {
+    get_adjacent_in_series_inner(conn, book_id).map(|(_, next)| next)
+}
+
+pub fn get_prev_in_series_inner(
+    conn: &Connection,
+    book_id: i64,
+) -> Result<Option<BookListItem>, String> {
+    get_adjacent_in_series_inner(conn, book_id).map(|(prev, _)| prev)
+}
+
+fn fetch_series_summary_inner(
+    conn: &Connection,
+    series_id: i64,
+) -> Result<SeriesSummary, String> {
+    let mut summary = conn
+        .query_row(
+            "SELECT
+                s.id,
+                s.name,
+                c.id,
+                c.name,
+                c.slug,
+                c.kind,
+                s.description,
+                s.cover_book_id,
+                COUNT(b.id) AS book_count,
+                COALESCE(SUM(CASE WHEN b.reading_status = 'completed' THEN 1 ELSE 0 END), 0) AS completed_count,
+                COALESCE(AVG(b.progress_percent), 0.0) AS average_progress,
+                MAX(b.last_read_at) AS last_read_at
+             FROM series s
+             INNER JOIN categories c ON c.id = s.category_id
+             LEFT JOIN books b ON b.series_id = s.id AND b.missing = 0
+             WHERE s.id = ?1
+             GROUP BY s.id",
+            params![series_id],
+            |row| {
+                let custom_cover_book_id: Option<i64> = row.get(7)?;
+                Ok(SeriesSummary {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    category_id: row.get(2)?,
+                    category_name: row.get(3)?,
+                    category_slug: row.get(4)?,
+                    category_kind: row.get(5)?,
+                    description: row.get(6)?,
+                    cover_book_id: None,
+                    custom_cover_book_id,
+                    custom_cover_book_ids: Vec::new(),
+                    book_count: row.get(8)?,
+                    completed_count: row.get(9)?,
+                    average_progress: row.get(10)?,
+                    last_read_at: row.get(11)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("series not found: {series_id}"))?;
+
+    let (effective, selected) =
+        load_series_custom_cover_book_ids(conn, summary.id, summary.custom_cover_book_id)?;
+    summary.cover_book_id = effective;
+    summary.custom_cover_book_id = selected.first().copied();
+    summary.custom_cover_book_ids = selected;
+    Ok(summary)
+}
+
+pub fn get_series_metadata_details_inner(
+    conn: &Connection,
+    series_id: i64,
+) -> Result<SeriesMetadataDetailsDto, String> {
+    let series = fetch_series_summary_inner(conn, series_id)?;
+
+    let mut author_stmt = conn
+        .prepare("SELECT author FROM books WHERE series_id = ?1 AND missing = 0")
+        .map_err(|e| e.to_string())?;
+    let authors: Vec<Option<String>> = author_stmt
+        .query_map(params![series_id], |r| r.get(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    let mut distinct_authors: HashSet<String> = HashSet::new();
+    let mut first_author: Option<String> = None;
+    let mut has_missing_author = false;
+    for raw in &authors {
+        match raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(clean) => {
+                if first_author.is_none() {
+                    first_author = Some(clean.to_string());
+                }
+                distinct_authors.insert(clean.to_ascii_lowercase());
+            }
+            None => {
+                has_missing_author = true;
+            }
+        }
+    }
+
+    let has_mixed_authors =
+        distinct_authors.len() > 1 || (distinct_authors.len() == 1 && has_missing_author);
+    let common_author = if distinct_authors.len() == 1 && !has_missing_author {
+        first_author
+    } else {
+        None
+    };
+
+    let total_books = series.book_count;
+    let mut shelf_ids = Vec::new();
+    let mut partial_shelf_ids = Vec::new();
+    if total_books > 0 {
+        let mut shelf_stmt = conn
+            .prepare(
+                "SELECT sb.shelf_id, COUNT(DISTINCT sb.book_id)
+                 FROM shelf_books sb
+                 INNER JOIN books b ON b.id = sb.book_id
+                 WHERE b.series_id = ?1 AND b.missing = 0
+                 GROUP BY sb.shelf_id
+                 ORDER BY sb.shelf_id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = shelf_stmt
+            .query_map(params![series_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (shelf_id, count) = row.map_err(|e| e.to_string())?;
+            if count >= total_books {
+                shelf_ids.push(shelf_id);
+            } else if count > 0 {
+                partial_shelf_ids.push(shelf_id);
+            }
+        }
+    }
+
+    Ok(SeriesMetadataDetailsDto {
+        series,
+        common_author,
+        has_mixed_authors,
+        shelf_ids,
+        partial_shelf_ids,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_series_metadata_inner(
+    conn: &Connection,
+    series_id: i64,
+    name: &str,
+    category_slug: Option<&str>,
+    author: Option<&str>,
+    apply_author: bool,
+    description: Option<&str>,
+    apply_description: bool,
+    reading_status: Option<&str>,
+    add_tags: Option<&[String]>,
+    add_shelf_ids: Option<&[i64]>,
+    remove_shelf_ids: Option<&[i64]>,
+    cover_book_id: Option<i64>,
+    apply_cover_book_id: bool,
+    cover_book_ids: Option<&[i64]>,
+    apply_cover_book_ids: bool,
+) -> Result<SeriesSummary, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("series name cannot be empty".to_string());
+    }
+
+    let current: Option<(String, i64, Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT name, category_id, description, cover_book_id FROM series WHERE id = ?1",
+            params![series_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    let Some((_current_name, current_category_id, current_description, current_cover_book_id)) =
+        current
+    else {
+        return Err(format!("series not found: {series_id}"));
+    };
+
+    let target_category_id = match category_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(slug) => conn
+            .query_row(
+                "SELECT id FROM categories
+                 WHERE slug = ?1 OR LOWER(folder_name) = LOWER(?1) OR LOWER(name) = LOWER(?1)
+                 LIMIT 1",
+                params![slug],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("unknown category: {slug}"))?,
+        None => current_category_id,
+    };
+
+    let next_description = if apply_description {
+        description
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    } else {
+        current_description
+    };
+
+    conn.execute_batch("SAVEPOINT update_series;")
+        .map_err(|e| format!("failed to start series update transaction: {e}"))?;
+
+    let result = (|| -> Result<i64, String> {
+        let now = Utc::now().to_rfc3339();
+
+        let existing_target_id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM series WHERE name = ?1 AND category_id = ?2 AND id != ?3 LIMIT 1",
+                params![clean_name, target_category_id, series_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let final_series_id = if let Some(existing_id) = existing_target_id {
+            conn.execute(
+                "UPDATE books
+                 SET series_id = ?1,
+                     category_id = ?2,
+                     updated_at = ?3
+                 WHERE series_id = ?4",
+                params![existing_id, target_category_id, now, series_id],
+            )
+            .map_err(|e| e.to_string())?;
+
+            if apply_description {
+                conn.execute(
+                    "UPDATE series SET description = ?1 WHERE id = ?2",
+                    params![next_description, existing_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            if !apply_cover_book_id && !apply_cover_book_ids {
+                conn.execute(
+                    "INSERT OR IGNORE INTO series_cover_books (series_id, book_id, added_at)
+                     SELECT ?1, book_id, added_at FROM series_cover_books WHERE series_id = ?2",
+                    params![existing_id, series_id],
+                )
+                .map_err(|e| e.to_string())?;
+                if let Some(src_cover_id) = current_cover_book_id {
+                    let target_cover: Option<i64> = conn
+                        .query_row(
+                            "SELECT cover_book_id FROM series WHERE id = ?1",
+                            params![existing_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?
+                        .flatten();
+                    if target_cover.is_none() {
+                        conn.execute(
+                            "UPDATE series SET cover_book_id = ?1 WHERE id = ?2",
+                            params![src_cover_id, existing_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+
+            conn.execute("DELETE FROM series WHERE id = ?1", params![series_id])
+                .map_err(|e| e.to_string())?;
+
+            existing_id
+        } else {
+            conn.execute(
+                "UPDATE series SET name = ?1, category_id = ?2, description = ?3 WHERE id = ?4",
+                params![clean_name, target_category_id, next_description, series_id],
+            )
+            .map_err(|e| e.to_string())?;
+
+            conn.execute(
+                "UPDATE books
+                 SET category_id = ?1,
+                     updated_at = ?2
+                 WHERE series_id = ?3",
+                params![target_category_id, now, series_id],
+            )
+            .map_err(|e| e.to_string())?;
+
+            series_id
+        };
+
+        // If all books in this series come from one dedicated `mode = 'category'` linked source,
+        // update that source's category_id so future rescans keep new chapters in the new category.
+        if target_category_id != current_category_id {
+            let mut src_stmt = conn
+                .prepare("SELECT DISTINCT source_id FROM books WHERE series_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let source_ids: Vec<Option<i64>> = src_stmt
+                .query_map(params![final_series_id], |r| r.get(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+
+            if source_ids.len() == 1 {
+                if let Some(only_source_id) = source_ids[0] {
+                    let is_dedicated_category_source: bool = conn
+                        .query_row(
+                            "SELECT
+                                (SELECT mode FROM library_sources WHERE id = ?1) = 'category'
+                                AND (SELECT COUNT(*) FROM books WHERE source_id = ?1 AND (series_id IS NULL OR series_id != ?2)) = 0",
+                            params![only_source_id, final_series_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    if is_dedicated_category_source {
+                        conn.execute(
+                            "UPDATE library_sources SET category_id = ?1 WHERE id = ?2",
+                            params![target_category_id, only_source_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+
+        let mut id_stmt = conn
+            .prepare("SELECT id FROM books WHERE series_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let book_ids: Vec<i64> = id_stmt
+            .query_map(params![final_series_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        if apply_author {
+            let clean_author = author
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            conn.execute(
+                "UPDATE books SET author = ?1, updated_at = ?2 WHERE series_id = ?3",
+                params![clean_author, now, final_series_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        if let Some(raw_status) = reading_status.map(str::trim).filter(|s| !s.is_empty()) {
+            let status_lower = raw_status.to_ascii_lowercase();
+            if status_lower != "keep" {
+                match status_lower.as_str() {
+                    "completed" => {
+                        conn.execute(
+                            "UPDATE books
+                             SET reading_status = 'completed',
+                                 progress_percent = 100.0,
+                                 progress_anchor = NULL,
+                                 updated_at = ?1
+                             WHERE series_id = ?2",
+                            params![now, final_series_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    "unread" => {
+                        conn.execute(
+                            "UPDATE books
+                             SET reading_status = 'unread',
+                                 progress_percent = 0.0,
+                                 progress_anchor = NULL,
+                                 last_read_at = NULL,
+                                 updated_at = ?1
+                             WHERE series_id = ?2",
+                            params![now, final_series_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    "reading" => {
+                        conn.execute(
+                            "UPDATE books
+                             SET reading_status = 'reading',
+                                 progress_percent = CASE
+                                     WHEN progress_percent <= 0.0 OR progress_percent >= 100.0 THEN 50.0
+                                     ELSE progress_percent
+                                 END,
+                                 progress_anchor = CASE
+                                     WHEN progress_percent <= 0.0 OR progress_percent >= 100.0 THEN NULL
+                                     ELSE progress_anchor
+                                 END,
+                                 last_read_at = COALESCE(last_read_at, ?1),
+                                 updated_at = ?1
+                             WHERE series_id = ?2",
+                            params![now, final_series_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    other => {
+                        return Err(format!("invalid reading status: {other}"));
+                    }
+                }
+            }
+        }
+
+        if let Some(tag_slice) = add_tags {
+            let mut seen = HashSet::new();
+            for raw_tag in tag_slice {
+                let trimmed = raw_tag.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !seen.insert(trimmed.to_ascii_lowercase()) {
+                    continue;
+                }
+                conn.execute(
+                    "INSERT OR IGNORE INTO tags (name) VALUES (?1)",
+                    params![trimmed],
+                )
+                .map_err(|e| e.to_string())?;
+
+                let tag_id: i64 = conn
+                    .query_row(
+                        "SELECT id FROM tags WHERE name = ?1",
+                        params![trimmed],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                for &bid in &book_ids {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO book_tags (book_id, tag_id) VALUES (?1, ?2)",
+                        params![bid, tag_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        let mut active_id_stmt = conn
+            .prepare("SELECT id FROM books WHERE series_id = ?1 AND missing = 0")
+            .map_err(|e| e.to_string())?;
+        let active_book_ids: Vec<i64> = active_id_stmt
+            .query_map(params![final_series_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        if let Some(add_shelves) = add_shelf_ids {
+            for &sid in add_shelves {
+                for &bid in &active_book_ids {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO shelf_books (shelf_id, book_id, added_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![sid, bid, now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        if let Some(remove_shelves) = remove_shelf_ids {
+            for &sid in remove_shelves {
+                for &bid in &active_book_ids {
+                    conn.execute(
+                        "DELETE FROM shelf_books WHERE shelf_id = ?1 AND book_id = ?2",
+                        params![sid, bid],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        if apply_cover_book_ids {
+            let ids = cover_book_ids.unwrap_or(&[]);
+            replace_series_cover_books_raw(conn, final_series_id, ids, &now)?;
+        } else if apply_cover_book_id {
+            let ids = cover_book_id.map(|id| vec![id]).unwrap_or_default();
+            replace_series_cover_books_raw(conn, final_series_id, &ids, &now)?;
+        }
+
+        for bid in book_ids {
+            sync_book_fts(conn, bid).map_err(|e| e.to_string())?;
+        }
+
+        Ok(final_series_id)
+    })();
+
+    match result {
+        Ok(final_id) => {
+            conn.execute_batch("RELEASE SAVEPOINT update_series;")
+                .map_err(|e| format!("failed to commit series update: {e}"))?;
+            fetch_series_summary_inner(conn, final_id)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT update_series; RELEASE SAVEPOINT update_series;",
+            );
+            Err(err)
+        }
+    }
 }
 
 pub fn list_shelves_inner(conn: &Connection) -> Result<Vec<ShelfSummary>, String> {
@@ -2177,10 +2939,124 @@ pub async fn link_library_items_batch(
     let paths = state.paths.clone();
     let db = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = db
-            .lock()
-            .map_err(|_| "database lock poisoned".to_string())?;
-        link_library_items_batch_inner(&paths, &guard, &items)
+        let (created_ids, skipped) = {
+            let conn = db
+                .lock()
+                .map_err(|_| "database lock poisoned".to_string())?;
+            let mut created_ids: Vec<i64> = Vec::new();
+            let mut skipped: Vec<ImportedFileResult> = Vec::new();
+
+            for item in &items {
+                let trimmed = item.path.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let pb = std::path::PathBuf::from(trimmed);
+                let mode = item.mode.trim();
+
+                if mode == "file" {
+                    if !pb.is_file() {
+                        skipped.push(ImportedFileResult {
+                            source_path: trimmed.to_string(),
+                            relative_path: String::new(),
+                            skipped_reason: Some("file does not exist".to_string()),
+                        });
+                        continue;
+                    }
+                    let ext = pb.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    if crate::formats::FormatKind::from_extension(ext).is_none() {
+                        skipped.push(ImportedFileResult {
+                            source_path: trimmed.to_string(),
+                            relative_path: String::new(),
+                            skipped_reason: Some(format!("unsupported file format: .{ext}")),
+                        });
+                        continue;
+                    }
+                } else if !pb.is_dir() {
+                    skipped.push(ImportedFileResult {
+                        source_path: trimmed.to_string(),
+                        relative_path: String::new(),
+                        skipped_reason: Some("folder does not exist".to_string()),
+                    });
+                    continue;
+                }
+
+                let clean_path = clean_display_path(&pb);
+                let display_label = item
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| pb.file_name().and_then(|n| n.to_str()).map(str::to_string))
+                    .unwrap_or_else(|| clean_path.clone());
+
+                let effective_slug = if mode == "root" {
+                    None
+                } else {
+                    match resolve_or_create_category(
+                        &paths,
+                        &conn,
+                        item.category_slug.as_deref(),
+                        item.create_category_name.as_deref(),
+                    ) {
+                        Ok(opt) => opt.map(|(s, _)| s),
+                        Err(err) => {
+                            skipped.push(ImportedFileResult {
+                                source_path: trimmed.to_string(),
+                                relative_path: String::new(),
+                                skipped_reason: Some(err),
+                            });
+                            continue;
+                        }
+                    }
+                };
+
+                match crate::db::add_library_source(
+                    &conn,
+                    &display_label,
+                    &clean_path,
+                    mode,
+                    effective_slug.as_deref(),
+                ) {
+                    Ok(created) => created_ids.push(created.id),
+                    Err(err) => skipped.push(ImportedFileResult {
+                        source_path: trimmed.to_string(),
+                        relative_path: String::new(),
+                        skipped_reason: Some(err),
+                    }),
+                }
+            }
+            (created_ids, skipped)
+        };
+
+        let scan = scan_library_with_mutex(&paths, &db).map_err(|e| e.to_string())?;
+
+        let created_sources = {
+            let conn = db
+                .lock()
+                .map_err(|_| "database lock poisoned".to_string())?;
+            let mut created_sources = Vec::with_capacity(created_ids.len());
+            for sid in created_ids {
+                if let Ok(Some(dto)) = crate::db::get_library_source(&conn, sid) {
+                    created_sources.push(dto);
+                }
+            }
+            created_sources
+        };
+
+        crate::logging::info(&format!(
+            "Batch linked {} source(s) ({} skipped); scan added={}",
+            created_sources.len(),
+            skipped.len(),
+            scan.added
+        ));
+
+        Ok(BatchLinkResult {
+            created_sources,
+            skipped,
+            scan,
+        })
     })
     .await
     .map_err(|e| format!("batch link task failed: {e}"))?
@@ -2386,10 +3262,108 @@ pub async fn copy_library_items_batch(
     let paths = state.paths.clone();
     let db = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = db
-            .lock()
-            .map_err(|_| "database lock poisoned".to_string())?;
-        copy_library_items_batch_inner(&paths, &guard, &items)
+        let (imported, skipped) = {
+            let conn = db
+                .lock()
+                .map_err(|_| "database lock poisoned".to_string())?;
+            let mut imported = Vec::new();
+            let mut skipped = Vec::new();
+
+            for item in &items {
+                let trimmed = item.path.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let pb = std::path::PathBuf::from(trimmed);
+                if !pb.exists() {
+                    skipped.push(ImportedFileResult {
+                        source_path: trimmed.to_string(),
+                        relative_path: String::new(),
+                        skipped_reason: Some("source path does not exist".to_string()),
+                    });
+                    continue;
+                }
+
+                let Some((_slug, folder_name)) = resolve_or_create_category(
+                    &paths,
+                    &conn,
+                    item.category_slug.as_deref(),
+                    item.create_category_name.as_deref(),
+                )? else {
+                    skipped.push(ImportedFileResult {
+                        source_path: trimmed.to_string(),
+                        relative_path: String::new(),
+                        skipped_reason: Some("no target library folder specified".to_string()),
+                    });
+                    continue;
+                };
+
+                if pb.is_file() {
+                    let res = import_files_to_library(
+                        &paths,
+                        &conn,
+                        &[trimmed.to_string()],
+                        &folder_name,
+                        item.series_name.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    imported.extend(res.imported);
+                    skipped.extend(res.skipped);
+                } else if pb.is_dir() {
+                    copy_dir_viewable_recursive(
+                        &paths,
+                        &conn,
+                        &pb,
+                        &folder_name,
+                        item.series_name.as_deref(),
+                        &mut imported,
+                        &mut skipped,
+                    )?;
+                }
+            }
+            (imported, skipped)
+        };
+
+        let scan = scan_library_with_mutex(&paths, &db).map_err(|e| e.to_string())?;
+
+        for item in &imported {
+            let row: Option<(i64, String, i64)> = {
+                let conn = db
+                    .lock()
+                    .map_err(|_| "database lock poisoned".to_string())?;
+                conn.query_row(
+                    "SELECT id, format, is_folder FROM books WHERE relative_path = ?1",
+                    params![item.relative_path],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            };
+
+            if let Some((book_id, format, is_folder_int)) = row {
+                if let Ok(abs_path) = paths.resolve_library_path(&item.relative_path) {
+                    if let Err(err) = enrich_book_metadata_and_cover_with_mutex(
+                        &paths,
+                        &db,
+                        book_id,
+                        &abs_path,
+                        &format,
+                        is_folder_int != 0,
+                    ) {
+                        logging::warn(&format!(
+                            "Metadata/cover enrichment skipped for {}: {}",
+                            item.relative_path, err
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(BatchCopyResult {
+            imported,
+            skipped,
+            scan,
+        })
     })
     .await
     .map_err(|e| format!("batch copy task failed: {e}"))?
@@ -2555,20 +3529,21 @@ pub async fn add_library_source(
             })
             .unwrap_or_else(|| clean_path.clone());
 
-        let guard = db
-            .lock()
-            .map_err(|_| "database lock poisoned".to_string())?;
-
-        let created = crate::db::add_library_source(
-            &guard,
-            &display_label,
-            &clean_path,
-            trimmed_mode,
-            category_slug.as_deref(),
-        )?;
+        let created = {
+            let guard = db
+                .lock()
+                .map_err(|_| "database lock poisoned".to_string())?;
+            crate::db::add_library_source(
+                &guard,
+                &display_label,
+                &clean_path,
+                trimmed_mode,
+                category_slug.as_deref(),
+            )?
+        };
 
         let mut added_book_ids = Vec::new();
-        if let Ok(summary) = crate::library::scanner::scan_library(&paths, &guard) {
+        if let Ok(summary) = scan_library_with_mutex(&paths, &db) {
             crate::logging::info(&format!(
                 "Linked source '{}' ({}) scanned: total={} added={} unchanged={}",
                 created.label, created.mode, summary.total, summary.added, summary.unchanged
@@ -2577,9 +3552,14 @@ pub async fn add_library_source(
         }
 
         // Re-fetch so `book_count` reflects the immediate scan.
-        let mut dto = crate::db::get_library_source(&guard, created.id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "linked source not found after scan".to_string())?;
+        let mut dto = {
+            let guard = db
+                .lock()
+                .map_err(|_| "database lock poisoned".to_string())?;
+            crate::db::get_library_source(&guard, created.id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "linked source not found after scan".to_string())?
+        };
         dto.added_book_ids = added_book_ids;
         Ok(dto)
     })
@@ -2632,42 +3612,50 @@ pub async fn toggle_library_source(
     let paths = state.paths.clone();
     let db = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = db
-            .lock()
-            .map_err(|_| "database lock poisoned".to_string())?;
-        let updated = crate::db::toggle_library_source(&guard, source_id, enabled)?;
-        if !enabled {
-            let book_ids: Vec<i64> = {
-                let mut stmt = guard
-                    .prepare("SELECT id FROM books WHERE source_id = ?1")
+        let updated = {
+            let guard = db
+                .lock()
+                .map_err(|_| "database lock poisoned".to_string())?;
+            let updated = crate::db::toggle_library_source(&guard, source_id, enabled)?;
+            if !enabled {
+                let book_ids: Vec<i64> = {
+                    let mut stmt = guard
+                        .prepare("SELECT id FROM books WHERE source_id = ?1")
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map(params![source_id], |r| r.get(0))
+                        .map_err(|e| e.to_string())?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?;
+                    rows
+                };
+                guard
+                    .execute(
+                        "UPDATE books SET missing = 1 WHERE source_id = ?1",
+                        params![source_id],
+                    )
                     .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(params![source_id], |r| r.get(0))
-                    .map_err(|e| e.to_string())?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| e.to_string())?;
-                rows
-            };
-            guard
-                .execute(
-                    "UPDATE books SET missing = 1 WHERE source_id = ?1",
-                    params![source_id],
-                )
-                .map_err(|e| e.to_string())?;
-            for bid in book_ids {
-                crate::commands::book::evict_reflowable_cache(bid);
-                crate::protocol::cache::shared_resource_cache().invalidate_book(bid);
+                for bid in book_ids {
+                    crate::commands::book::evict_reflowable_cache(bid);
+                    crate::protocol::cache::shared_resource_cache().invalidate_book(bid);
+                }
             }
-        }
+            updated
+        };
         let mut added_book_ids = Vec::new();
-        if let Ok(summary) = crate::library::scanner::scan_library(&paths, &guard) {
+        if let Ok(summary) = scan_library_with_mutex(&paths, &db) {
             if enabled {
                 added_book_ids = summary.added_book_ids;
             }
         }
-        let mut dto = crate::db::get_library_source(&guard, updated.id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "linked folder not found".to_string())?;
+        let mut dto = {
+            let guard = db
+                .lock()
+                .map_err(|_| "database lock poisoned".to_string())?;
+            crate::db::get_library_source(&guard, updated.id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "linked folder not found".to_string())?
+        };
         dto.added_book_ids = added_book_ids;
         Ok(dto)
     })
@@ -2771,6 +3759,10 @@ mod tests {
         assert_eq!(next.map(|b| b.id), Some(id1));
         assert!(get_next_in_series_inner(&conn, id1).expect("no next").is_none());
 
+        let prev = get_prev_in_series_inner(&conn, id1).expect("prev in series");
+        assert_eq!(prev.map(|b| b.id), Some(id2));
+        assert!(get_prev_in_series_inner(&conn, id2).expect("no prev").is_none());
+
         // Cover upload via base64 data URL resizes and writes PNG thumbnail.
         let img = image::RgbaImage::from_pixel(500, 750, image::Rgba([79, 98, 60, 255]));
         let mut cursor = Cursor::new(Vec::new());
@@ -2817,6 +3809,248 @@ mod tests {
         let shelf2 = create_shelf_inner(&conn, "Weekend", None).expect("shelf2");
         assert_eq!(add_books_to_shelf_inner(&conn, shelf2.id, &[id1, id2, id1]).expect("add bulk"), 2);
         assert_eq!(add_books_to_shelf_inner(&conn, shelf2.id, &[id1]).expect("add dup"), 0);
+    }
+
+    #[test]
+    fn update_series_metadata_moves_category_renames_completes_and_merges() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = PortablePaths::from_root(tmp.path().join("OliveReader"));
+        paths.ensure_directories().expect("dirs");
+        let conn = open_and_migrate(&paths.db_path).expect("db");
+
+        let (id1, _) = upsert_scanned_book(
+            &conn,
+            &ScannedBookInput {
+                title: "Dungeon Meal Vol 1".to_string(),
+                author: None,
+                series_name: Some("Dungeon Meal".to_string()),
+                category_folder: "Light Novels".to_string(),
+                format: "cbz".to_string(),
+                relative_path: "Light Novels/Dungeon Meal/01.cbz".to_string(),
+                is_folder: false,
+                file_size: 100,
+                content_hash: "dm-01".to_string(),
+            },
+        )
+        .expect("insert 1");
+        let (id2, _) = upsert_scanned_book(
+            &conn,
+            &ScannedBookInput {
+                title: "Dungeon Meal Vol 2".to_string(),
+                author: None,
+                series_name: Some("Dungeon Meal".to_string()),
+                category_folder: "Light Novels".to_string(),
+                format: "cbz".to_string(),
+                relative_path: "Light Novels/Dungeon Meal/02.cbz".to_string(),
+                is_folder: false,
+                file_size: 100,
+                content_hash: "dm-02".to_string(),
+            },
+        )
+        .expect("insert 2");
+
+        let initial_series = list_series_inner(&conn, Some("light-novels")).expect("ln series");
+        assert_eq!(initial_series.len(), 1);
+        let sid = initial_series[0].id;
+
+        let shelf = create_shelf_inner(&conn, "Favorites", None).expect("shelf");
+        toggle_book_shelf_inner(&conn, shelf.id, id1).expect("add 1");
+        let details = get_series_metadata_details_inner(&conn, sid).expect("details");
+        assert_eq!(details.partial_shelf_ids, vec![shelf.id]);
+        assert!(details.shelf_ids.is_empty());
+
+        let updated = update_series_metadata_inner(
+            &conn,
+            sid,
+            "Delicious in Dungeon",
+            Some("manga"),
+            Some("Ryoko Kui"),
+            true,
+            Some("Monsters and cooking"),
+            true,
+            Some("completed"),
+            Some(&["Fantasy".to_string()]),
+            Some(&[shelf.id]),
+            None,
+            None,
+            false,
+            None,
+            false,
+        )
+        .expect("bulk update");
+
+        assert_eq!(updated.name, "Delicious in Dungeon");
+        assert_eq!(updated.category_slug, "manga");
+        assert_eq!(updated.completed_count, 2);
+        assert!((updated.average_progress - 100.0).abs() < 0.001);
+        assert_eq!(updated.description.as_deref(), Some("Monsters and cooking"));
+
+        let after_details = get_series_metadata_details_inner(&conn, updated.id).expect("after");
+        assert_eq!(after_details.common_author.as_deref(), Some("Ryoko Kui"));
+        assert!(!after_details.has_mixed_authors);
+        assert_eq!(after_details.shelf_ids, vec![shelf.id]);
+        assert!(after_details.partial_shelf_ids.is_empty());
+
+        let books = list_series_books_inner(&conn, updated.id).expect("books");
+        assert_eq!(books.len(), 2);
+        assert!(books.iter().all(|b| b.category_slug == "manga" && b.reading_status == "completed"));
+
+        // Verify FTS picked up the new series name, author, and tag.
+        let hits = list_books(
+            &conn,
+            &BookListQuery {
+                search: Some("Fantasy".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("fts fantasy");
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|b| b.id == id1) && hits.iter().any(|b| b.id == id2));
+
+        // Create a second series in Manga and merge the first series into it.
+        let (_id3, _) = upsert_scanned_book(
+            &conn,
+            &ScannedBookInput {
+                title: "Delicious in Dungeon Vol 3".to_string(),
+                author: Some("Ryoko Kui".to_string()),
+                series_name: Some("Target Merge".to_string()),
+                category_folder: "Manga".to_string(),
+                format: "cbz".to_string(),
+                relative_path: "Manga/Target Merge/03.cbz".to_string(),
+                is_folder: false,
+                file_size: 100,
+                content_hash: "dm-03".to_string(),
+            },
+        )
+        .expect("insert 3");
+        let target_id: i64 = conn
+            .query_row("SELECT id FROM series WHERE name = 'Target Merge'", [], |r| r.get(0))
+            .expect("target id");
+
+        let merged = update_series_metadata_inner(
+            &conn,
+            updated.id,
+            "Target Merge",
+            Some("manga"),
+            None,
+            false,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            false,
+        )
+        .expect("merge");
+        assert_eq!(merged.id, target_id);
+        assert_eq!(merged.book_count, 3);
+        let old_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM series WHERE id = ?1", params![updated.id], |r| r.get(0))
+            .expect("old gone");
+        assert_eq!(old_count, 0);
+    }
+
+    #[test]
+    fn series_cover_defaults_to_first_chapter_naturally_and_supports_override() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = PortablePaths::from_root(tmp.path().join("OliveReader"));
+        paths.ensure_directories().expect("dirs");
+        let conn = open_and_migrate(&paths.db_path).expect("db");
+
+        // Insert Chapter 10 before Chapter 2 with NULL volume_number so lexicographic sort would fail.
+        let (ch10_id, _) = upsert_scanned_book(
+            &conn,
+            &ScannedBookInput {
+                title: "Chapter 10".to_string(),
+                author: None,
+                series_name: Some("Dungeon".to_string()),
+                category_folder: "Manga".to_string(),
+                format: "cbz".to_string(),
+                relative_path: "Manga/Dungeon/ch10.cbz".to_string(),
+                is_folder: false,
+                file_size: 100,
+                content_hash: "cov-10".to_string(),
+            },
+        )
+        .expect("insert ch10");
+        let (ch2_id, _) = upsert_scanned_book(
+            &conn,
+            &ScannedBookInput {
+                title: "Chapter 2".to_string(),
+                author: None,
+                series_name: Some("Dungeon".to_string()),
+                category_folder: "Manga".to_string(),
+                format: "cbz".to_string(),
+                relative_path: "Manga/Dungeon/ch2.cbz".to_string(),
+                is_folder: false,
+                file_size: 100,
+                content_hash: "cov-2".to_string(),
+            },
+        )
+        .expect("insert ch2");
+        let (other_id, _) = upsert_scanned_book(
+            &conn,
+            &ScannedBookInput {
+                title: "Other Series Vol 1".to_string(),
+                author: None,
+                series_name: Some("Other".to_string()),
+                category_folder: "Manga".to_string(),
+                format: "cbz".to_string(),
+                relative_path: "Manga/Other/v1.cbz".to_string(),
+                is_folder: false,
+                file_size: 100,
+                content_hash: "cov-other".to_string(),
+            },
+        )
+        .expect("insert other");
+
+        // Give all three a cached cover path marker so cover resolution prefers covers.
+        conn.execute(
+            "UPDATE books SET cover_cache_path = id || '.png'",
+            [],
+        )
+        .expect("mark covers");
+
+        let series_list = list_series_inner(&conn, Some("manga")).expect("list series");
+        let dungeon = series_list
+            .iter()
+            .find(|s| s.name == "Dungeon")
+            .expect("dungeon series");
+
+        // Natural order puts Chapter 2 before Chapter 10 as the default cover.
+        assert_eq!(dungeon.cover_book_id, Some(ch2_id));
+        assert_eq!(dungeon.custom_cover_book_id, None);
+
+        // Selecting Chapter 10 as custom thumbnail persists and overrides default.
+        let overridden = set_series_cover_book_inner(&conn, dungeon.id, Some(ch10_id))
+            .expect("set custom cover");
+        assert_eq!(overridden.cover_book_id, Some(ch10_id));
+        assert_eq!(overridden.custom_cover_book_id, Some(ch10_id));
+
+        // Rejects a book belonging to another series.
+        assert!(set_series_cover_book_inner(&conn, dungeon.id, Some(other_id)).is_err());
+
+        // Resetting to None restores Auto (first chapter: Chapter 2).
+        let reset = set_series_cover_book_inner(&conn, dungeon.id, None).expect("reset cover");
+        assert_eq!(reset.cover_book_id, Some(ch2_id));
+        assert_eq!(reset.custom_cover_book_id, None);
+        assert!(reset.custom_cover_book_ids.is_empty());
+
+        // Multi-select stores multiple chapters in natural order and rejects foreign books.
+        let multi = set_series_cover_books_inner(&conn, dungeon.id, &[ch10_id, ch2_id, ch10_id])
+            .expect("set multiple covers");
+        assert_eq!(multi.custom_cover_book_ids, vec![ch2_id, ch10_id]);
+        assert_eq!(multi.custom_cover_book_id, Some(ch2_id));
+        assert!(set_series_cover_books_inner(&conn, dungeon.id, &[ch2_id, other_id]).is_err());
+
+        // Clearing multi-select restores Auto.
+        let cleared = set_series_cover_books_inner(&conn, dungeon.id, &[]).expect("clear covers");
+        assert!(cleared.custom_cover_book_ids.is_empty());
+        assert_eq!(cleared.cover_book_id, Some(ch2_id));
     }
 
     #[test]

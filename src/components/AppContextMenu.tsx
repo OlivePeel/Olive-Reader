@@ -9,6 +9,7 @@ import {
   FolderInput,
   FolderOpen,
   Home,
+  Image,
   Info,
   Layers,
   List,
@@ -35,7 +36,15 @@ export type ContextMenuTarget =
   | { kind: "series"; series: SeriesSummary }
   | { kind: "category"; category: CategorySummary }
   | { kind: "shelf"; shelf: ShelfSummary }
-  | { kind: "reader"; selectedText: string }
+  | {
+      kind: "reader";
+      selectedText: string;
+      mangaImage?: {
+        bookId: number;
+        entryPath: string;
+        pageNumber: number | null;
+      };
+    }
   | { kind: "input"; element: HTMLInputElement | HTMLTextAreaElement }
   | { kind: "workspace" };
 
@@ -54,10 +63,17 @@ export interface AppContextMenuProps {
   onClose: () => void;
   onOpenBook: (book: BookListItem) => void;
   onEditBook: (book: BookListItem) => void;
+  getSeriesThumbnailState?: (book: BookListItem) => {
+    inPool: boolean;
+    poolSize: number;
+  } | null;
+  onSetBookAsSeriesThumbnail?: (book: BookListItem) => void;
   onSetBookStatus: (book: BookListItem, status: "completed" | "unread") => void;
   onToggleBookShelf: (shelfId: number, bookId: number) => void;
   onOpenNewShelf: () => void;
   onSelectSeries: (series: SeriesSummary) => void;
+  onEditSeries: (series: SeriesSummary) => void;
+  onSetSeriesStatus: (series: SeriesSummary, status: "completed" | "unread") => void;
   onAddSeriesToShelf: (shelfId: number, seriesId: number) => void;
   onSelectShelf: (shelfId: number) => void;
   onManageShelfBooks: (shelf: ShelfSummary) => void;
@@ -68,6 +84,11 @@ export interface AppContextMenuProps {
   onRequestDeleteCategory: (category: CategorySummary) => void;
   onReaderOpenDrawer: (drawer: ReaderDrawerId) => void;
   onReaderToggleZenRail: () => void;
+  onCopyMangaImage: (
+    bookId: number,
+    entryPath: string,
+    pageNumber: number | null
+  ) => void;
   onBackToMenu: () => void;
   onOpenImport: () => void;
   onScanLibrary: () => void;
@@ -107,10 +128,14 @@ export function AppContextMenu({
   onClose,
   onOpenBook,
   onEditBook,
+  getSeriesThumbnailState,
+  onSetBookAsSeriesThumbnail,
   onSetBookStatus,
   onToggleBookShelf,
   onOpenNewShelf,
   onSelectSeries,
+  onEditSeries,
+  onSetSeriesStatus,
   onAddSeriesToShelf,
   onSelectShelf,
   onManageShelfBooks,
@@ -121,6 +146,7 @@ export function AppContextMenu({
   onRequestDeleteCategory,
   onReaderOpenDrawer,
   onReaderToggleZenRail,
+  onCopyMangaImage,
   onBackToMenu,
   onOpenImport,
   onScanLibrary,
@@ -289,6 +315,26 @@ export function AppContextMenu({
             <span>Edit Details & Cover</span>
           </button>
 
+          {book.seriesName && onSetBookAsSeriesThumbnail && (() => {
+            const thumbState = getSeriesThumbnailState?.(book) ?? null;
+            const label = thumbState?.inPool
+              ? "Remove from Series Thumbnails"
+              : thumbState && thumbState.poolSize > 0
+                ? "Add to Series Thumbnails"
+                : "Use as Series Thumbnail";
+            return (
+              <button
+                type="button"
+                role="menuitem"
+                className="app-context-item"
+                onClick={() => run(() => onSetBookAsSeriesThumbnail(book))}
+              >
+                <Image size={14} strokeWidth={1.75} aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            );
+          })()}
+
           {!isCompleted && (
             <button
               type="button"
@@ -366,12 +412,17 @@ export function AppContextMenu({
 
     if (target.kind === "series") {
       const { series } = target;
+      const allCompleted =
+        series.bookCount > 0 && series.completedCount >= series.bookCount;
+      const hasAnyProgress =
+        series.completedCount > 0 || series.averageProgress > 0;
       return (
         <>
           <div className="app-context-header">
             <div className="app-context-title">{series.name}</div>
             <div className="app-context-meta">
-              {series.bookCount} {series.bookCount === 1 ? "volume" : "volumes"}
+              {series.categoryName} / {series.bookCount}{" "}
+              {series.bookCount === 1 ? "volume" : "volumes"}
             </div>
           </div>
 
@@ -384,6 +435,40 @@ export function AppContextMenu({
             <Layers size={14} strokeWidth={1.75} aria-hidden="true" />
             <span>Open Series</span>
           </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="app-context-item"
+            onClick={() => run(() => onEditSeries(series))}
+          >
+            <Pencil size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>Edit Series &amp; All Volumes...</span>
+          </button>
+
+          {!allCompleted && (
+            <button
+              type="button"
+              role="menuitem"
+              className="app-context-item"
+              onClick={() => run(() => onSetSeriesStatus(series, "completed"))}
+            >
+              <Check size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>Mark All as Read</span>
+            </button>
+          )}
+
+          {hasAnyProgress && (
+            <button
+              type="button"
+              role="menuitem"
+              className="app-context-item"
+              onClick={() => run(() => onSetSeriesStatus(series, "unread"))}
+            >
+              <BookOpen size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>Mark All as Unread</span>
+            </button>
+          )}
 
           <div className="app-context-divider" role="separator" />
           <div className="app-context-section-label">Custom Shelves</div>
@@ -538,6 +623,30 @@ export function AppContextMenu({
                 {currentBook.format.toUpperCase()}
               </div>
             </div>
+          )}
+
+          {target.mangaImage && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="app-context-item"
+                onClick={() => {
+                  const img = target.mangaImage!;
+                  run(() =>
+                    onCopyMangaImage(img.bookId, img.entryPath, img.pageNumber)
+                  );
+                }}
+              >
+                <Copy size={14} strokeWidth={1.75} aria-hidden="true" />
+                <span>
+                  {target.mangaImage.pageNumber !== null
+                    ? `Copy Image (Page ${target.mangaImage.pageNumber})`
+                    : "Copy Image"}
+                </span>
+              </button>
+              <div className="app-context-divider" role="separator" />
+            </>
           )}
 
           {target.selectedText && (

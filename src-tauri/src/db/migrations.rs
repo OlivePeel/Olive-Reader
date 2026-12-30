@@ -156,6 +156,22 @@ DROP TABLE library_sources;
 ALTER TABLE library_sources_new RENAME TO library_sources;
 "#;
 
+const MIGRATION_005_SERIES_COVER_BOOK: &str = r#"
+ALTER TABLE series ADD COLUMN cover_book_id INTEGER REFERENCES books(id) ON DELETE SET NULL;
+"#;
+
+const MIGRATION_006_SERIES_COVER_BOOKS: &str = r#"
+CREATE TABLE IF NOT EXISTS series_cover_books (
+    series_id INTEGER NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+    book_id   INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    added_at  TEXT NOT NULL,
+    PRIMARY KEY (series_id, book_id)
+);
+CREATE INDEX IF NOT EXISTS idx_series_cover_books_series ON series_cover_books(series_id);
+INSERT OR IGNORE INTO series_cover_books (series_id, book_id, added_at)
+SELECT id, cover_book_id, created_at FROM series WHERE cover_book_id IS NOT NULL;
+"#;
+
 pub fn run_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -218,6 +234,29 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         })();
         let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
         tx_res?;
+    }
+
+    let has_cover_book_col: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('series') WHERE name = 'cover_book_id'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_cover_book_col {
+        conn.execute_batch(MIGRATION_005_SERIES_COVER_BOOK)?;
+    }
+    if current_version < 5 {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
+            params![now],
+        )?;
+    }
+
+    conn.execute_batch(MIGRATION_006_SERIES_COVER_BOOKS)?;
+    if current_version < 6 {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (6, ?1)",
+            params![now],
+        )?;
     }
 
     seed_default_categories(conn, &now)?;

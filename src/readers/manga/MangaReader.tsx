@@ -4,7 +4,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ChangeEvent,
   type CSSProperties,
   type MouseEvent,
 } from "react";
@@ -12,14 +11,18 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowLeftRight,
   BookOpen,
+  Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Columns2,
   GalleryVertical,
   Info,
+  List,
   Maximize2,
   MoveHorizontal,
   MoveVertical,
+  SkipBack,
   SkipForward,
   Square,
   ZoomIn,
@@ -78,6 +81,8 @@ export interface MangaPageMeta {
   fitMode: MangaFitMode;
   zoomPercent: number;
   toc: MangaTocEntry[];
+  prevVolumeBookId: number | null;
+  prevVolumeTitle: string | null;
   nextVolumeBookId: number | null;
   nextVolumeTitle: string | null;
 }
@@ -87,6 +92,12 @@ export interface MangaJumpRequest {
   seq: number;
 }
 
+export type MangaControlRequest =
+  | { kind: "coverOffset"; value: boolean; seq: number }
+  | { kind: "fitMode"; value: MangaFitMode; seq: number }
+  | { kind: "zoomDelta"; delta: number; seq: number }
+  | { kind: "zoomReset"; seq: number };
+
 export interface MangaReaderProps {
   book: BookListItem;
   settings: AppSettings;
@@ -94,10 +105,22 @@ export interface MangaReaderProps {
   jumpRequest?: MangaJumpRequest | null;
   /** Optional explicit direction change signal from Appearance drawer (overrides comic/manga defaults). */
   directionRequest?: { direction: MangaDirection; seq: number } | null;
+  /** Optional control command from Appearance drawer (cover offset, fit mode, zoom). */
+  controlRequest?: MangaControlRequest | null;
+  /** When stepping backward from page 1 into a completed previous chapter, open on its last page. */
+  openAtEnd?: boolean;
   /** Fires whenever the user advances pages/spreads so host can persist reading progress. */
   onProgressChange?: (update: MangaProgressUpdate) => void;
+  /** Fires when user steps backward into the previous volume/chapter in series. */
+  onPrevVolume?: (
+    prevBookId: number,
+    prevTitle: string | null,
+    options?: { preferEnd?: boolean }
+  ) => void;
   /** Fires when user activates seamless transition to the next volume/chapter in series. */
   onNextVolume?: (nextBookId: number, nextTitle: string | null) => void;
+  /** Fires when user picks a specific chapter/volume from the top-bar dropdown. */
+  onSelectVolume?: (bookId: number) => void;
   /** Fires when manifest loads or page/layout state updates so host drawers stay in sync. */
   onPageMetaChange?: (meta: MangaPageMeta) => void;
   /** Optional hook to mirror direction/layout toggles back to settings. */
@@ -129,8 +152,12 @@ export function MangaReader({
   settings,
   jumpRequest,
   directionRequest,
+  controlRequest,
+  openAtEnd,
   onProgressChange,
+  onPrevVolume,
   onNextVolume,
+  onSelectVolume,
   onPageMetaChange,
   onUpdateSettings,
 }: MangaReaderProps) {
@@ -154,6 +181,8 @@ export function MangaReader({
   const [fitMode, setFitMode] = useState<MangaFitMode>("fit-height");
   const [zoomPercent, setZoomPercent] = useState<number>(100);
   const [currentPageIndex, setCurrentPageIndex] = useState<number>(0);
+  const [toolbarRevealed, setToolbarRevealed] = useState<boolean>(false);
+  const [chaptersMenuOpen, setChaptersMenuOpen] = useState<boolean>(false);
 
   // Dynamic dimension overrides discovered via <img onLoad> (e.g. CBR or missing header probes).
   const [measuredDims, setMeasuredDims] = useState<
@@ -177,8 +206,11 @@ export function MangaReader({
   const lastSettingsDirRef = useRef<MangaDirection>(settings.mangaDirection);
   const lastHandledJumpSeqRef = useRef<number>(-1);
   const lastHandledDirSeqRef = useRef<number>(-1);
+  const lastHandledControlSeqRef = useRef<number>(-1);
   const activeBookIdRef = useRef<number>(book.id);
   activeBookIdRef.current = book.id;
+  const openAtEndRef = useRef<boolean>(Boolean(openAtEnd));
+  openAtEndRef.current = Boolean(openAtEnd);
   const mountedRef = useRef<boolean>(true);
   const suppressWebtoonObserverUntilRef = useRef<number>(0);
   const pendingWebtoonScrollPageRef = useRef<number | null>(null);
@@ -188,6 +220,12 @@ export function MangaReader({
 
   const stageScrollRef = useRef<HTMLDivElement | null>(null);
   const webtoonRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const toolbarRef = useRef<HTMLElement | null>(null);
+  const chaptersWrapRef = useRef<HTMLDivElement | null>(null);
+  const activeChapterBtnRef = useRef<HTMLButtonElement | null>(null);
+  const progressTrackRef = useRef<HTMLDivElement | null>(null);
+  const [scrubRawFraction, setScrubRawFraction] = useState<number | null>(null);
+  const [isDraggingScrub, setIsDraggingScrub] = useState<boolean>(false);
 
   const revokeAllCachedBlobs = useCallback(() => {
     for (const url of blobCacheRef.current.values()) {
@@ -206,6 +244,28 @@ export function MangaReader({
       revokeAllCachedBlobs();
     };
   }, [revokeAllCachedBlobs]);
+
+  // Apply explicit control commands from Appearance drawer (cover offset, fit mode, zoom).
+  useEffect(() => {
+    if (!controlRequest || controlRequest.seq === lastHandledControlSeqRef.current) {
+      return;
+    }
+    lastHandledControlSeqRef.current = controlRequest.seq;
+    if (controlRequest.kind === "coverOffset") {
+      setCoverOffset(controlRequest.value);
+    } else if (controlRequest.kind === "fitMode") {
+      setFitMode(controlRequest.value);
+      setZoomPercent(100);
+    } else if (controlRequest.kind === "zoomDelta") {
+      setFitMode("custom");
+      setZoomPercent((prev) =>
+        Math.max(MIN_ZOOM_PERCENT, Math.min(MAX_ZOOM_PERCENT, prev + controlRequest.delta))
+      );
+    } else if (controlRequest.kind === "zoomReset") {
+      setZoomPercent(100);
+      setFitMode("fit-screen");
+    }
+  }, [controlRequest]);
 
   // Apply explicit direction changes from Appearance drawer (even on comics where default differs).
   useEffect(() => {
@@ -239,6 +299,8 @@ export function MangaReader({
     setFailedIpcKeys({});
     setMeasuredDims({});
     setErrorMessage(null);
+    setToolbarRevealed(false);
+    setChaptersMenuOpen(false);
     setLoading(true);
     lastReportedAnchorRef.current = "";
     lastHandledJumpSeqRef.current = -1;
@@ -268,13 +330,18 @@ export function MangaReader({
           settings
         );
 
-        const initialPage = Math.max(
-          0,
-          Math.min(
-            Math.max(0, loaded.pages.length - 1),
-            loaded.initialPageIndex || 0
-          )
-        );
+        const initialPage =
+          openAtEndRef.current &&
+          loaded.readingStatus === "completed" &&
+          loaded.pages.length > 0
+            ? loaded.pages.length - 1
+            : Math.max(
+                0,
+                Math.min(
+                  Math.max(0, loaded.pages.length - 1),
+                  loaded.initialPageIndex || 0
+                )
+              );
         if (defaults.layout === "webtoon" && initialPage > 0) {
           pendingWebtoonScrollPageRef.current = initialPage;
           suppressWebtoonObserverUntilRef.current = Date.now() + 900;
@@ -579,6 +646,8 @@ export function MangaReader({
       fitMode,
       zoomPercent,
       toc: manifest.toc,
+      prevVolumeBookId: manifest.prevVolumeBookId,
+      prevVolumeTitle: manifest.prevVolumeTitle,
       nextVolumeBookId: manifest.nextVolumeBookId,
       nextVolumeTitle: manifest.nextVolumeTitle,
     });
@@ -670,6 +739,11 @@ export function MangaReader({
     layout === "webtoon"
       ? webtoonScrollBounds.canNext
       : currentSlotIndex < slots.length - 1;
+  const isAtStart =
+    effectivePages.length > 0 &&
+    (layout === "webtoon"
+      ? !webtoonScrollBounds.canPrev && currentPageIndex <= 0
+      : !canGoPrev);
   const isAtEnd =
     effectivePages.length > 0 &&
     (layout === "webtoon"
@@ -692,11 +766,17 @@ export function MangaReader({
 
   const goNext = useCallback(() => {
     if (layout === "webtoon") {
-      if (stageScrollRef.current) {
+      if (
+        stageScrollRef.current &&
+        stageScrollRef.current.scrollTop + stageScrollRef.current.clientHeight <
+          stageScrollRef.current.scrollHeight - 2
+      ) {
         stageScrollRef.current.scrollBy({
           top: Math.round(stageScrollRef.current.clientHeight * 0.85),
           behavior: "smooth",
         });
+      } else if (manifest?.nextVolumeBookId != null && onNextVolume) {
+        onNextVolume(manifest.nextVolumeBookId, manifest.nextVolumeTitle);
       }
       return;
     }
@@ -720,10 +800,14 @@ export function MangaReader({
 
   const goPrev = useCallback(() => {
     if (layout === "webtoon") {
-      if (stageScrollRef.current) {
+      if (stageScrollRef.current && stageScrollRef.current.scrollTop > 2) {
         stageScrollRef.current.scrollBy({
           top: -Math.round(stageScrollRef.current.clientHeight * 0.85),
           behavior: "smooth",
+        });
+      } else if (manifest?.prevVolumeBookId != null && onPrevVolume) {
+        onPrevVolume(manifest.prevVolumeBookId, manifest.prevVolumeTitle, {
+          preferEnd: true,
         });
       }
       return;
@@ -731,8 +815,12 @@ export function MangaReader({
 
     if (currentSlotIndex > 0) {
       goToSlot(currentSlotIndex - 1);
+    } else if (manifest?.prevVolumeBookId != null && onPrevVolume) {
+      onPrevVolume(manifest.prevVolumeBookId, manifest.prevVolumeTitle, {
+        preferEnd: true,
+      });
     }
-  }, [currentSlotIndex, goToSlot, layout]);
+  }, [currentSlotIndex, goToSlot, layout, manifest, onPrevVolume]);
 
   const adjustZoom = useCallback((delta: number) => {
     setFitMode("custom");
@@ -794,7 +882,7 @@ export function MangaReader({
 
       if (
         event.key === " " &&
-        target?.closest("button, a, [role='button'], summary")
+        target?.closest("button, a, [role='button'], [role='slider'], summary")
       ) {
         return;
       }
@@ -1015,25 +1103,6 @@ export function MangaReader({
     [fetchPageViaIpc, ipcFallbackKeys, manifest]
   );
 
-  const handleScrubberChange = useCallback(
-    (event: ChangeEvent<HTMLInputElement>) => {
-      const val = Number(event.target.value);
-      if (!Number.isFinite(val)) return;
-
-      if (layout === "webtoon") {
-        const clamped = Math.max(0, Math.min(effectivePages.length - 1, val));
-        setCurrentPageIndex(clamped);
-        const el = webtoonRefs.current.get(clamped);
-        if (el) {
-          el.scrollIntoView({ behavior: "auto", block: "start" });
-        }
-      } else {
-        goToSlot(val);
-      }
-    },
-    [effectivePages.length, goToSlot, layout]
-  );
-
   const updateLayout = useCallback(
     (next: MangaLayoutMode) => {
       setLayout(next);
@@ -1060,14 +1129,90 @@ export function MangaReader({
     return {};
   }, [fitMode, zoomPercent]);
 
-  const scrubberMax =
-    layout === "webtoon"
-      ? Math.max(0, effectivePages.length - 1)
-      : Math.max(0, slots.length - 1);
-  const scrubberValue =
-    layout === "webtoon" ? currentPageIndex : currentSlotIndex;
-  const scrubberDir: "rtl" | "ltr" =
-    layout !== "webtoon" && direction === "rtl" ? "rtl" : "ltr";
+  const isRtlScrub = layout !== "webtoon" && direction === "rtl";
+  const canScrub =
+    !loading &&
+    !errorMessage &&
+    (layout === "webtoon" ? effectivePages.length > 1 : slots.length > 1);
+
+  const fractionFromPointerEvent = (clientX: number): number => {
+    const el = progressTrackRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+  };
+
+  const seekToRawFraction = useCallback(
+    (rawFrac: number) => {
+      if (effectivePages.length <= 1) return;
+      const clampedRaw = Math.min(1, Math.max(0, rawFrac));
+      const logicalFrac = isRtlScrub ? 1 - clampedRaw : clampedRaw;
+
+      if (layout === "webtoon") {
+        const targetPage = Math.max(
+          0,
+          Math.min(
+            effectivePages.length - 1,
+            Math.round(logicalFrac * (effectivePages.length - 1))
+          )
+        );
+        suppressWebtoonObserverUntilRef.current = Date.now() + 300;
+        setCurrentPageIndex(targetPage);
+        const el = webtoonRefs.current.get(targetPage);
+        if (el) {
+          el.scrollIntoView({ behavior: "auto", block: "start" });
+        }
+      } else {
+        const maxSlot = Math.max(0, slots.length - 1);
+        const targetSlot = Math.max(
+          0,
+          Math.min(maxSlot, Math.round(logicalFrac * maxSlot))
+        );
+        goToSlot(targetSlot);
+      }
+    },
+    [effectivePages.length, goToSlot, isRtlScrub, layout, slots.length]
+  );
+
+  const scrubPreview = useMemo(() => {
+    if (!canScrub || scrubRawFraction === null) {
+      return null;
+    }
+    const logicalFrac = isRtlScrub ? 1 - scrubRawFraction : scrubRawFraction;
+    if (layout === "webtoon") {
+      const targetPage = Math.max(
+        0,
+        Math.min(
+          effectivePages.length - 1,
+          Math.round(logicalFrac * Math.max(0, effectivePages.length - 1))
+        )
+      );
+      return {
+        label: `Page ${targetPage + 1} / ${effectivePages.length}`,
+        percent: computeProgressPercent(targetPage, effectivePages.length),
+        badge: null as string | null,
+      };
+    }
+
+    const maxSlot = Math.max(0, slots.length - 1);
+    const targetSlot = Math.max(
+      0,
+      Math.min(maxSlot, Math.round(logicalFrac * maxSlot))
+    );
+    const slot = slots[targetSlot];
+    const endPageIdx = slot?.endPageIndex ?? 0;
+    const badge = slot?.isWideSplash
+      ? "Wide Spread"
+      : slot?.reason === "cover"
+        ? "Cover"
+        : null;
+    return {
+      label: formatSpreadLabel(slot, effectivePages.length),
+      percent: computeProgressPercent(endPageIdx, effectivePages.length),
+      badge,
+    };
+  }, [canScrub, effectivePages.length, isRtlScrub, layout, scrubRawFraction, slots]);
 
   const activeEndPage =
     layout === "webtoon"
@@ -1078,6 +1223,11 @@ export function MangaReader({
     effectivePages.length
   );
 
+  const displayedFillPercent =
+    isDraggingScrub && scrubRawFraction !== null
+      ? (isRtlScrub ? 1 - scrubRawFraction : scrubRawFraction) * 100
+      : progressPercent;
+
   const pageLabel =
     layout === "webtoon"
       ? effectivePages.length > 0
@@ -1085,11 +1235,158 @@ export function MangaReader({
         : "0 / 0"
       : formatSpreadLabel(activeSlot, effectivePages.length);
 
+  // Close chapters dropdown on outside click or Escape, and scroll active chapter into view.
+  useEffect(() => {
+    if (!chaptersMenuOpen) return;
+
+    const raf = requestAnimationFrame(() => {
+      activeChapterBtnRef.current?.scrollIntoView({ block: "nearest" });
+    });
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (
+        chaptersWrapRef.current &&
+        !chaptersWrapRef.current.contains(event.target as Node)
+      ) {
+        setChaptersMenuOpen(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setChaptersMenuOpen(false);
+      }
+    };
+
+    window.addEventListener("pointerdown", handlePointerDown, true);
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("pointerdown", handlePointerDown, true);
+      window.removeEventListener("keydown", handleKeyDown, true);
+    };
+  }, [chaptersMenuOpen]);
+
+  const seriesChapters = manifest?.seriesChapters ?? [];
+
   return (
     <div className="manga-reader" data-layout={layout} data-direction={direction}>
-      {/* Compact top control bar (crisp straight corners, monochrome Lucide icons) */}
-      <header className="manga-toolbar" aria-label="Manga reader controls">
+      <div
+        className="manga-toolbar-hotspot"
+        onMouseEnter={() => setToolbarRevealed(true)}
+        aria-hidden="true"
+      />
+
+      {/* Auto-hidden overlay control bar (reveals on top-edge hover or keyboard focus) */}
+      <header
+        ref={toolbarRef}
+        className={`manga-toolbar ${
+          toolbarRevealed || chaptersMenuOpen ? "is-revealed" : ""
+        }`}
+        aria-label="Manga reader controls"
+        onMouseEnter={() => setToolbarRevealed(true)}
+        onMouseLeave={() => {
+          if (chaptersMenuOpen) return;
+          setToolbarRevealed(false);
+          if (
+            document.activeElement instanceof HTMLElement &&
+            toolbarRef.current?.contains(document.activeElement)
+          ) {
+            document.activeElement.blur();
+          }
+        }}
+      >
         <div className="manga-toolbar-group">
+          {manifest && seriesChapters.length > 0 && (
+            <div ref={chaptersWrapRef} className="manga-chapters-wrap">
+              <button
+                type="button"
+                className={`manga-tool-btn manga-tool-standalone manga-chapters-trigger ${
+                  chaptersMenuOpen ? "is-active" : ""
+                }`}
+                onClick={() => setChaptersMenuOpen((prev) => !prev)}
+                aria-haspopup="menu"
+                aria-expanded={chaptersMenuOpen}
+                title={manifest.title || "Chapters"}
+              >
+                <List size={14} strokeWidth={1.75} aria-hidden="true" />
+                <span className="manga-chapters-trigger-label">
+                  {manifest.title || "Chapters"}
+                </span>
+                <span className="manga-chapters-trigger-count">
+                  ({seriesChapters.length})
+                </span>
+                <ChevronDown size={13} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+
+              {chaptersMenuOpen && (
+                <div
+                  className="manga-chapters-dropdown"
+                  role="menu"
+                  aria-label="Series chapters"
+                >
+                  <div className="manga-chapters-dropdown-head">
+                    <span className="manga-chapters-dropdown-title">
+                      {manifest.series || "Chapters"}
+                    </span>
+                    <span className="manga-chapters-dropdown-count">
+                      {seriesChapters.length}{" "}
+                      {seriesChapters.length === 1 ? "chapter" : "chapters"}
+                    </span>
+                  </div>
+                  <div className="manga-chapters-grid olive-scroll">
+                    {seriesChapters.map((ch) => {
+                      const isCurrent = ch.bookId === manifest.bookId;
+                      const isCompleted = ch.readingStatus === "completed";
+                      const pct = Math.min(
+                        100,
+                        Math.max(0, Math.round(ch.progressPercent))
+                      );
+                      return (
+                        <button
+                          key={ch.bookId}
+                          ref={isCurrent ? activeChapterBtnRef : null}
+                          type="button"
+                          role="menuitem"
+                          className={`manga-chapter-item${
+                            isCurrent ? " is-current" : ""
+                          }${isCompleted ? " is-completed" : ""}`}
+                          title={ch.title}
+                          onClick={() => {
+                            setChaptersMenuOpen(false);
+                            setToolbarRevealed(false);
+                            if (!isCurrent) {
+                              onSelectVolume?.(ch.bookId);
+                            }
+                          }}
+                        >
+                          <span className="manga-chapter-item-title">
+                            {ch.title}
+                          </span>
+                          <span className="manga-chapter-item-status">
+                            {isCurrent ? (
+                              "Now"
+                            ) : isCompleted ? (
+                              <Check
+                                size={12}
+                                strokeWidth={2.25}
+                                aria-label="Completed"
+                              />
+                            ) : pct > 0 ? (
+                              `${pct}%`
+                            ) : null}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="manga-segmented" role="group" aria-label="Page layout">
             <button
               type="button"
@@ -1130,12 +1427,12 @@ export function MangaReader({
               onClick={toggleDirection}
               title={
                 direction === "rtl"
-                  ? "Reading Right-to-Left (Manga). Click to switch to LTR."
-                  : "Reading Left-to-Right (Comics). Click to switch to RTL."
+                  ? "Reading Right to Left (Manga). Click to switch to Left to Right."
+                  : "Reading Left to Right (Comics). Click to switch to Right to Left."
               }
             >
               <ArrowLeftRight size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{direction === "rtl" ? "RTL" : "LTR"}</span>
+              <span>{direction === "rtl" ? "Right to Left" : "Left to Right"}</span>
             </button>
           )}
 
@@ -1156,6 +1453,8 @@ export function MangaReader({
         </div>
 
         <div className="manga-toolbar-group">
+          <span className="manga-toolbar-page">{pageLabel}</span>
+
           <div className="manga-segmented" role="group" aria-label="Fit mode">
             <button
               type="button"
@@ -1251,7 +1550,7 @@ export function MangaReader({
               disabled={
                 direction === "rtl"
                   ? !canGoNext && manifest?.nextVolumeBookId == null
-                  : !canGoPrev
+                  : !canGoPrev && manifest?.prevVolumeBookId == null
               }
               aria-label={direction === "rtl" ? "Next spread" : "Previous spread"}
               title={
@@ -1276,7 +1575,7 @@ export function MangaReader({
               }}
               disabled={
                 direction === "rtl"
-                  ? !canGoPrev
+                  ? !canGoPrev && manifest?.prevVolumeBookId == null
                   : !canGoNext && manifest?.nextVolumeBookId == null
               }
               aria-label={direction === "rtl" ? "Previous spread" : "Next spread"}
@@ -1288,6 +1587,47 @@ export function MangaReader({
             >
               <ChevronRight size={20} strokeWidth={1.75} aria-hidden="true" />
             </button>
+
+            {isAtStart && manifest?.prevVolumeBookId != null && onPrevVolume && (
+              <button
+                type="button"
+                className={`manga-volume-pill is-prev ${
+                  direction === "rtl" ? "is-right" : "is-left"
+                }`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPrevVolume(
+                    manifest.prevVolumeBookId as number,
+                    manifest.prevVolumeTitle,
+                    { preferEnd: true }
+                  );
+                }}
+                title={manifest.prevVolumeTitle ?? "Previous Volume"}
+              >
+                <SkipBack size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>Prev Volume</span>
+              </button>
+            )}
+
+            {isAtEnd && manifest?.nextVolumeBookId != null && onNextVolume && (
+              <button
+                type="button"
+                className={`manga-volume-pill is-next ${
+                  direction === "rtl" ? "is-left" : "is-right"
+                }`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onNextVolume(
+                    manifest.nextVolumeBookId as number,
+                    manifest.nextVolumeTitle
+                  );
+                }}
+                title={manifest.nextVolumeTitle ?? "Next Volume"}
+              >
+                <SkipForward size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>Next Volume</span>
+              </button>
+            )}
           </>
         )}
 
@@ -1348,6 +1688,9 @@ export function MangaReader({
                       } ${
                         !activeSlot.isSolo && slotPos === 1 ? "is-right-leaf" : ""
                       }`}
+                      data-manga-book-id={failed ? undefined : (manifest?.bookId ?? book.id)}
+                      data-manga-resource-path={failed ? undefined : page.resourcePath}
+                      data-manga-page-number={failed ? undefined : page.index + 1}
                     >
                       {failed ? (
                         <div className="manga-page-placeholder">
@@ -1358,6 +1701,9 @@ export function MangaReader({
                           src={src}
                           alt={`${manifest?.title ?? book.title} — Page ${page.index + 1}`}
                           className="manga-page-img"
+                          data-manga-book-id={manifest?.bookId ?? book.id}
+                          data-manga-resource-path={page.resourcePath}
+                          data-manga-page-number={page.index + 1}
                           draggable={false}
                           decoding="async"
                           onLoad={(e) => handleImageLoad(page, e.currentTarget)}
@@ -1381,6 +1727,31 @@ export function MangaReader({
           {/* Webtoon / Long-Strip Continuous Vertical Viewport */}
           {!loading && !errorMessage && layout === "webtoon" && effectivePages.length > 0 && (
             <div className="manga-webtoon-column" style={zoomFrameStyle}>
+              {manifest?.prevVolumeBookId != null && onPrevVolume && (
+                <div className="manga-prev-volume-card">
+                  <div>
+                    <div className="manga-next-label">Start of Volume</div>
+                    <div className="manga-next-title">
+                      {manifest.prevVolumeTitle ?? "Previous Volume"}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() =>
+                      onPrevVolume(
+                        manifest.prevVolumeBookId as number,
+                        manifest.prevVolumeTitle,
+                        { preferEnd: false }
+                      )
+                    }
+                  >
+                    <SkipBack size={14} strokeWidth={1.75} aria-hidden="true" />
+                    <span>Previous Volume</span>
+                  </button>
+                </div>
+              )}
+
               {effectivePages.map((page) => {
                 const cacheKey = `${manifest?.bookId ?? book.id}:${page.resourcePath}`;
                 const src = resolveImageSrc(page);
@@ -1393,6 +1764,9 @@ export function MangaReader({
                   <div
                     key={`${manifest?.bookId ?? book.id}-strip-${page.index}`}
                     data-page-index={page.index}
+                    data-manga-book-id={failed ? undefined : (manifest?.bookId ?? book.id)}
+                    data-manga-resource-path={failed ? undefined : page.resourcePath}
+                    data-manga-page-number={failed ? undefined : page.index + 1}
                     ref={(el) => {
                       if (el) {
                         webtoonRefs.current.set(page.index, el);
@@ -1413,6 +1787,9 @@ export function MangaReader({
                         alt={`${manifest?.title ?? book.title} — Page ${page.index + 1}`}
                         className="manga-webtoon-img"
                         style={itemAspectStyle}
+                        data-manga-book-id={manifest?.bookId ?? book.id}
+                        data-manga-resource-path={page.resourcePath}
+                        data-manga-page-number={page.index + 1}
                         loading="lazy"
                         decoding="async"
                         draggable={false}
@@ -1456,76 +1833,92 @@ export function MangaReader({
         </div>
       </div>
 
-      {/* Bottom Scrubber & Status Bar */}
-      <footer className="manga-scrubber-bar" aria-label="Page navigation scrubber">
-        <div className="manga-scrubber-meta">
-          <span className="manga-page-counter">{pageLabel}</span>
-          <span className="manga-progress-pct">{progressPercent.toFixed(0)}%</span>
-          {layout !== "webtoon" && activeSlot?.isWideSplash && (
-            <span className="manga-badge">Wide Spread</span>
-          )}
-          {layout !== "webtoon" && activeSlot?.reason === "cover" && (
-            <span className="manga-badge">Cover</span>
-          )}
-        </div>
-
-        <div className="manga-scrubber-track">
-          <input
-            type="range"
-            className="manga-scrubber-input"
-            min={0}
-            max={scrubberMax}
-            step={1}
-            value={Math.min(scrubberMax, scrubberValue)}
-            dir={scrubberDir}
-            disabled={effectivePages.length <= 1}
-            onChange={handleScrubberChange}
-            onPointerUp={(e) => e.currentTarget.blur()}
-            aria-label="Jump to page"
-          />
-        </div>
-
-        <div className="manga-scrubber-actions">
-          <button
-            type="button"
-            className="manga-tool-btn manga-tool-standalone"
-            onClick={goPrev}
-            disabled={!canGoPrev}
-            title="Previous Page"
+      {/* Minimal hover + drag-to-scrub bottom progress bar matching the book reader */}
+      <div
+        ref={progressTrackRef}
+        className={`manga-progress-hit ${canScrub ? "is-scrubbable" : ""} ${
+          isDraggingScrub ? "is-dragging" : ""
+        } ${isRtlScrub ? "is-rtl" : "is-ltr"}`}
+        role="slider"
+        aria-label="Manga reading progress scrubber"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(displayedFillPercent)}
+        tabIndex={canScrub ? 0 : -1}
+        onPointerDown={(e) => {
+          if (!canScrub || e.button !== 0) return;
+          e.preventDefault();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          const rawFrac = fractionFromPointerEvent(e.clientX);
+          setIsDraggingScrub(true);
+          setScrubRawFraction(rawFrac);
+          seekToRawFraction(rawFrac);
+        }}
+        onPointerMove={(e) => {
+          if (!canScrub) return;
+          const rawFrac = fractionFromPointerEvent(e.clientX);
+          setScrubRawFraction(rawFrac);
+          if (isDraggingScrub) {
+            seekToRawFraction(rawFrac);
+          }
+        }}
+        onPointerUp={(e) => {
+          if (!isDraggingScrub) return;
+          try {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          } catch {
+            // Pointer capture may already be released.
+          }
+          const rawFrac = fractionFromPointerEvent(e.clientX);
+          seekToRawFraction(rawFrac);
+          setIsDraggingScrub(false);
+        }}
+        onPointerCancel={() => {
+          setIsDraggingScrub(false);
+          setScrubRawFraction(null);
+        }}
+        onPointerLeave={() => {
+          if (!isDraggingScrub) {
+            setScrubRawFraction(null);
+          }
+        }}
+      >
+        {scrubPreview && scrubRawFraction !== null && (
+          <div
+            className="manga-scrub-tooltip"
+            style={{
+              left: `clamp(96px, ${scrubRawFraction * 100}%, calc(100% - 96px))`,
+            }}
           >
-            <ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>Prev</span>
-          </button>
-
-          {isAtEnd && manifest?.nextVolumeBookId != null && onNextVolume ? (
-            <button
-              type="button"
-              className="manga-tool-btn manga-tool-next-vol"
-              onClick={() =>
-                onNextVolume(
-                  manifest.nextVolumeBookId as number,
-                  manifest.nextVolumeTitle
-                )
-              }
-              title={manifest.nextVolumeTitle ?? "Next Volume"}
-            >
-              <SkipForward size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>Next Volume</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="manga-tool-btn manga-tool-standalone"
-              onClick={goNext}
-              disabled={!canGoNext}
-              title="Next Page"
-            >
-              <span>Next</span>
-              <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
-            </button>
+            <span className="manga-scrub-page">{scrubPreview.label}</span>
+            <span className="manga-scrub-meta">
+              {Math.round(scrubPreview.percent)}%
+              {scrubPreview.badge ? ` · ${scrubPreview.badge}` : ""}
+            </span>
+          </div>
+        )}
+        <div className="manga-progress-track">
+          <div
+            className="manga-progress-fill"
+            style={{
+              width: `${Math.min(100, Math.max(0, displayedFillPercent))}%`,
+            }}
+          />
+          {canScrub && (
+            <div
+              className="manga-progress-thumb"
+              style={{
+                left: `${
+                  isRtlScrub
+                    ? 100 - Math.min(100, Math.max(0, displayedFillPercent))
+                    : Math.min(100, Math.max(0, displayedFillPercent))
+                }%`,
+              }}
+              aria-hidden="true"
+            />
           )}
         </div>
-      </footer>
+      </div>
     </div>
   );
 }

@@ -6,8 +6,9 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
 } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { BarChart3, Trash2, X } from "lucide-react";
+import { BarChart3, Check, Trash2, X } from "lucide-react";
 import {
   AppContextMenu,
   type AppContextMenuState,
@@ -23,6 +24,7 @@ import { ManageShelfBooksModal } from "./components/ManageShelfBooksModal";
 import { MetadataEditorDrawer } from "./components/MetadataEditorDrawer";
 import { NewBooksProgressModal } from "./components/NewBooksProgressModal";
 import { ReaderShell } from "./components/ReaderShell";
+import { SeriesEditorDrawer } from "./components/SeriesEditorDrawer";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { loadCustomFonts, type CustomFontEntry } from "./lib/customFonts";
 import {
@@ -30,6 +32,7 @@ import {
   MOUSE_FORWARD_BUTTON,
   addSeriesToShelf,
   batchUpdateReadingProgress,
+  copyMangaPageImage,
   createShelf,
   deleteCustomCategory,
   deleteShelf,
@@ -52,7 +55,10 @@ import {
   openPortableFolder,
   saveSettings,
   scanLibrary,
+  setSeriesCoverBooks,
+  suwayomiGetDownloadQueue,
   toggleBookShelf,
+  updateSeriesMetadata,
 } from "./lib/ipc";
 import {
   DEFAULT_SETTINGS,
@@ -68,6 +74,7 @@ import {
   type SeriesSummary,
   type ShelfSummary,
   type SortMode,
+  type SuwayomiDownloadQueueSnapshot,
   type ViewMode,
 } from "./types/olive";
 
@@ -104,8 +111,12 @@ export function App() {
   const [activeDrawer, setActiveDrawer] = useState<ReaderDrawerId | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [editingBook, setEditingBook] = useState<BookListItem | null>(null);
+  const [editingSeries, setEditingSeries] = useState<SeriesSummary | null>(null);
 
   const [importOpen, setImportOpen] = useState<boolean>(false);
+  const [suwayomiOpen, setSuwayomiOpen] = useState<boolean>(false);
+  const [suwayomiQueue, setSuwayomiQueue] =
+    useState<SuwayomiDownloadQueueSnapshot | null>(null);
   const [importInitialPaths, setImportInitialPaths] = useState<string[]>([]);
   const [importPreferredCategory, setImportPreferredCategory] = useState<string | null>(null);
   const [newBooksForProgress, setNewBooksForProgress] = useState<BookListItem[]>([]);
@@ -122,6 +133,8 @@ export function App() {
   const [deleteCategoryError, setDeleteCategoryError] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<AppContextMenuState | null>(null);
   const [focusNewShelfTrigger, setFocusNewShelfTrigger] = useState<number>(0);
+  const [clipboardToast, setClipboardToast] = useState<string | null>(null);
+  const clipboardToastTimerRef = useRef<number | null>(null);
 
   const deleteShelfDialogRef = useRef<HTMLDialogElement | null>(null);
   const deleteShelfTitleId = useId();
@@ -130,6 +143,18 @@ export function App() {
   const booksReqIdRef = useRef<number>(0);
   const seriesReqIdRef = useRef<number>(0);
   const prevSurfaceRef = useRef<AppSurface>("menu");
+  const filterRef = useRef({
+    activeCategory,
+    activeShelfId,
+    searchQuery,
+    sortMode,
+  });
+  filterRef.current = {
+    activeCategory,
+    activeShelfId,
+    searchQuery,
+    sortMode,
+  };
 
   const [statsOpen, setStatsOpen] = useState<boolean>(false);
   const [statsData, setStatsData] = useState<ReadingStatsDto | null>(null);
@@ -140,6 +165,7 @@ export function App() {
   type MenuHistoryEntry =
     | { kind: "category"; categorySlug: string }
     | { kind: "shelf"; shelfId: number }
+    | { kind: "suwayomi" }
     | {
         kind: "series";
         series: SeriesSummary;
@@ -165,28 +191,32 @@ export function App() {
       return;
     }
 
-    const nextEntry: MenuHistoryEntry = selectedSeries
-      ? {
-          kind: "series",
-          series: selectedSeries,
-          parentCategory: activeCategory,
-          parentShelfId: activeShelfId,
-        }
-      : activeShelfId !== null
-        ? { kind: "shelf", shelfId: activeShelfId }
-        : { kind: "category", categorySlug: activeCategory };
+    const nextEntry: MenuHistoryEntry = suwayomiOpen
+      ? { kind: "suwayomi" }
+      : selectedSeries
+        ? {
+            kind: "series",
+            series: selectedSeries,
+            parentCategory: activeCategory,
+            parentShelfId: activeShelfId,
+          }
+        : activeShelfId !== null
+          ? { kind: "shelf", shelfId: activeShelfId }
+          : { kind: "category", categorySlug: activeCategory };
 
     const current = history.entries[history.index];
     const isSame =
       current &&
       current.kind === nextEntry.kind &&
-      (nextEntry.kind === "category"
-        ? current.kind === "category" &&
-          current.categorySlug === nextEntry.categorySlug
-        : nextEntry.kind === "shelf"
-          ? current.kind === "shelf" && current.shelfId === nextEntry.shelfId
-          : current.kind === "series" &&
-            current.series.id === nextEntry.series.id);
+      (nextEntry.kind === "suwayomi"
+        ? current.kind === "suwayomi"
+        : nextEntry.kind === "category"
+          ? current.kind === "category" &&
+            current.categorySlug === nextEntry.categorySlug
+          : nextEntry.kind === "shelf"
+            ? current.kind === "shelf" && current.shelfId === nextEntry.shelfId
+            : current.kind === "series" &&
+              current.series.id === nextEntry.series.id);
 
     if (isSame) {
       history.entries[history.index] = nextEntry;
@@ -201,7 +231,7 @@ export function App() {
     }
     history.entries = trimmed;
     history.index = trimmed.length - 1;
-  }, [activeCategory, activeShelfId, selectedSeries]);
+  }, [activeCategory, activeShelfId, selectedSeries, suwayomiOpen]);
 
   const navigateMenuHistory = useCallback(
     (delta: -1 | 1) => {
@@ -226,14 +256,20 @@ export function App() {
         }
 
         const isSameAsCurrent =
-          entry.kind === "category"
-            ? !selectedSeries &&
-              activeShelfId === null &&
-              activeCategory === entry.categorySlug
-            : entry.kind === "shelf"
-              ? !selectedSeries && activeShelfId === entry.shelfId
-              : selectedSeries !== null &&
-                selectedSeries.id === entry.series.id;
+          entry.kind === "suwayomi"
+            ? suwayomiOpen
+            : entry.kind === "category"
+              ? !suwayomiOpen &&
+                !selectedSeries &&
+                activeShelfId === null &&
+                activeCategory === entry.categorySlug
+              : entry.kind === "shelf"
+                ? !suwayomiOpen &&
+                  !selectedSeries &&
+                  activeShelfId === entry.shelfId
+                : !suwayomiOpen &&
+                  selectedSeries !== null &&
+                  selectedSeries.id === entry.series.id;
 
         if (isSameAsCurrent) {
           nextIdx += delta;
@@ -243,16 +279,22 @@ export function App() {
         history.index = nextIdx;
         history.navigating = true;
 
-        if (entry.kind === "category") {
+        if (entry.kind === "suwayomi") {
+          setSelectedSeries(null);
+          setSuwayomiOpen(true);
+        } else if (entry.kind === "category") {
+          setSuwayomiOpen(false);
           setSelectedSeries(null);
           setActiveShelfId(null);
           setActiveCategory(entry.categorySlug);
         } else if (entry.kind === "shelf") {
+          setSuwayomiOpen(false);
           setSelectedSeries(null);
           setActiveShelfId(entry.shelfId);
         } else {
           const freshSeries =
             seriesList.find((s) => s.id === entry.series.id) ?? entry.series;
+          setSuwayomiOpen(false);
           setActiveCategory(entry.parentCategory);
           setActiveShelfId(entry.parentShelfId);
           setSelectedSeries(freshSeries);
@@ -260,7 +302,15 @@ export function App() {
         return;
       }
     },
-    [activeCategory, activeShelfId, categories, selectedSeries, shelves, seriesList]
+    [
+      activeCategory,
+      activeShelfId,
+      categories,
+      selectedSeries,
+      shelves,
+      seriesList,
+      suwayomiOpen,
+    ]
   );
 
   const refreshBooks = useCallback(
@@ -612,7 +662,8 @@ export function App() {
       folderModal !== null ||
       pendingDeleteCategory !== null ||
       newBooksForProgress.length > 0 ||
-      editingBook !== null;
+      editingBook !== null ||
+      editingSeries !== null;
 
     const isTextInputFocused = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
@@ -649,6 +700,7 @@ export function App() {
             if (next) {
               setStatsOpen(false);
               setEditingBook(null);
+              setEditingSeries(null);
             }
             return next;
           });
@@ -698,6 +750,7 @@ export function App() {
       const blockingOverlayOpen =
         settingsOpen ||
         editingBook !== null ||
+        editingSeries !== null ||
         importOpen ||
         managingShelf !== null ||
         pendingDeleteShelf !== null ||
@@ -723,6 +776,7 @@ export function App() {
           if (next) {
             setStatsOpen(false);
             setEditingBook(null);
+            setEditingSeries(null);
           }
           return next;
         });
@@ -780,7 +834,9 @@ export function App() {
     settingsOpen,
     statsOpen,
     editingBook,
+    editingSeries,
     importOpen,
+    suwayomiOpen,
     managingShelf,
     pendingDeleteShelf,
     folderModal,
@@ -991,7 +1047,7 @@ export function App() {
             progressPercent: status === "completed" ? 100 : 0,
           },
         ]);
-        setCoverVersion((v) => v + 1);
+        setSeriesDataVersion((v) => v + 1);
         await Promise.all([
           refreshBooks(activeCategory, activeShelfId, searchQuery, sortMode),
           refreshSeries(activeCategory),
@@ -1142,10 +1198,34 @@ export function App() {
       }
       if (surface === "reader") {
         const selectedText = window.getSelection()?.toString().trim() ?? "";
+        let mangaImage:
+          | { bookId: number; entryPath: string; pageNumber: number | null }
+          | undefined;
+        if (rawTarget instanceof HTMLElement) {
+          const imgHost = rawTarget.closest<HTMLElement>(
+            "[data-manga-book-id][data-manga-resource-path]"
+          );
+          if (imgHost) {
+            const bookId = Number(imgHost.dataset.mangaBookId);
+            const entryPath = imgHost.dataset.mangaResourcePath;
+            const pageRaw = imgHost.dataset.mangaPageNumber;
+            const parsedPage = pageRaw ? Number(pageRaw) : NaN;
+            if (Number.isFinite(bookId) && bookId > 0 && entryPath) {
+              mangaImage = {
+                bookId,
+                entryPath,
+                pageNumber:
+                  Number.isFinite(parsedPage) && parsedPage > 0
+                    ? Math.floor(parsedPage)
+                    : null,
+              };
+            }
+          }
+        }
         setContextMenu({
           x: event.clientX,
           y: event.clientY,
-          target: { kind: "reader", selectedText },
+          target: { kind: "reader", selectedText, mangaImage },
         });
         return;
       }
@@ -1159,6 +1239,105 @@ export function App() {
     window.addEventListener("contextmenu", onWindowContextMenu);
     return () => window.removeEventListener("contextmenu", onWindowContextMenu);
   }, [surface]);
+
+  useEffect(() => {
+    return () => {
+      if (clipboardToastTimerRef.current !== null) {
+        window.clearTimeout(clipboardToastTimerRef.current);
+        clipboardToastTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const showClipboardToast = useCallback((message: string) => {
+    setClipboardToast(message);
+    if (clipboardToastTimerRef.current !== null) {
+      window.clearTimeout(clipboardToastTimerRef.current);
+    }
+    clipboardToastTimerRef.current = window.setTimeout(() => {
+      clipboardToastTimerRef.current = null;
+      setClipboardToast(null);
+    }, 2000);
+  }, []);
+
+  const handleCopyMangaImage = useCallback(
+    (bookId: number, entryPath: string, pageNumber: number | null) => {
+      void copyMangaPageImage(bookId, entryPath)
+        .then(() => {
+          showClipboardToast(
+            pageNumber !== null ? `Page ${pageNumber} copied` : "Image copied"
+          );
+        })
+        .catch((err) => {
+          console.error("Failed to copy manga image:", err);
+          showClipboardToast("Failed to copy image");
+        });
+    },
+    [showClipboardToast]
+  );
+
+  // Global listener for persistent Suwayomi download queue progress & auto-rescan completion.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    let unlistenQueue: (() => void) | null = null;
+    let unlistenScan: (() => void) | null = null;
+
+    suwayomiGetDownloadQueue()
+      .then((snap) => {
+        if (!cancelled) setSuwayomiQueue(snap);
+      })
+      .catch(() => {});
+
+    listen<SuwayomiDownloadQueueSnapshot>("suwayomi-queue-updated", (event) => {
+      if (!cancelled) setSuwayomiQueue(event.payload);
+    })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlistenQueue = stop;
+      })
+      .catch(() => {});
+
+    listen<ScanSummary>("suwayomi-queue-scan-complete", (event) => {
+      if (cancelled) return;
+      const summary = event.payload;
+      setLastScan(summary);
+      setCoverVersion((v) => v + 1);
+      setSeriesDataVersion((v) => v + 1);
+      const { activeCategory: cat, activeShelfId: shelfId, searchQuery: sq, sortMode: sm } =
+        filterRef.current;
+      void Promise.all([
+        refreshCategories(),
+        refreshSeries(cat),
+        refreshShelves(),
+        refreshBooks(cat, shelfId, sq, sm),
+        refreshLastActiveBook(),
+      ]);
+      showClipboardToast(
+        summary.added > 0
+          ? `Library updated: ${summary.added} new chapter${summary.added === 1 ? "" : "s"}`
+          : "Library rescanned after downloads"
+      );
+    })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlistenScan = stop;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (unlistenQueue) unlistenQueue();
+      if (unlistenScan) unlistenScan();
+    };
+  }, [
+    refreshBooks,
+    refreshCategories,
+    refreshLastActiveBook,
+    refreshSeries,
+    refreshShelves,
+    showClipboardToast,
+  ]);
 
   const handleOpenImport = useCallback(
     (initialPaths?: string[], preferredCategoryFolder?: string) => {
@@ -1198,6 +1377,173 @@ export function App() {
       refreshLastActiveBook,
       refreshSeries,
       refreshShelves,
+    ]
+  );
+
+  const handleSeriesUpdated = useCallback(
+    (updated: SeriesSummary, originalSeriesId: number) => {
+      setEditingSeries(null);
+      setSeriesDataVersion((v) => v + 1);
+      menuHistoryRef.current.entries = menuHistoryRef.current.entries.map(
+        (entry) =>
+          entry.kind === "series" &&
+          (entry.series.id === originalSeriesId || entry.series.id === updated.id)
+            ? { ...entry, series: updated }
+            : entry
+      );
+      setSelectedSeries((prev) =>
+        prev && (prev.id === originalSeriesId || prev.id === updated.id)
+          ? updated
+          : prev
+      );
+      void Promise.all([
+        refreshLibrarySources(),
+        refreshCategories(),
+        refreshSeries(activeCategory),
+        refreshShelves(),
+        refreshBooks(activeCategory, activeShelfId, searchQuery, sortMode),
+        refreshLastActiveBook(),
+      ]);
+    },
+    [
+      activeCategory,
+      activeShelfId,
+      searchQuery,
+      sortMode,
+      refreshBooks,
+      refreshCategories,
+      refreshLastActiveBook,
+      refreshLibrarySources,
+      refreshSeries,
+      refreshShelves,
+    ]
+  );
+
+  const findSeriesForBook = useCallback(
+    (book: BookListItem): SeriesSummary | null => {
+      if (!book.seriesName) return null;
+      return (
+        (selectedSeries &&
+        selectedSeries.name === book.seriesName &&
+        selectedSeries.categorySlug === book.categorySlug
+          ? selectedSeries
+          : null) ??
+        seriesList.find(
+          (s) =>
+            s.name === book.seriesName && s.categorySlug === book.categorySlug
+        ) ??
+        null
+      );
+    },
+    [selectedSeries, seriesList]
+  );
+
+  const getSeriesThumbnailState = useCallback(
+    (book: BookListItem) => {
+      const matched = findSeriesForBook(book);
+      if (!matched) return null;
+      const pool = matched.customCoverBookIds ?? [];
+      return {
+        inPool: pool.includes(book.id),
+        poolSize: pool.length,
+      };
+    },
+    [findSeriesForBook]
+  );
+
+  const handleSetBookAsSeriesThumbnail = useCallback(
+    async (book: BookListItem) => {
+      if (!book.seriesName) return;
+      let matched = findSeriesForBook(book);
+      if (!matched) {
+        try {
+          const all = await listSeries(book.categorySlug);
+          matched = all.find((s) => s.name === book.seriesName) ?? null;
+        } catch {
+          matched = null;
+        }
+      }
+      if (!matched) {
+        showClipboardToast("Could not find parent series");
+        return;
+      }
+
+      const currentPool = matched.customCoverBookIds ?? [];
+      const alreadyInPool = currentPool.includes(book.id);
+      const nextPool = alreadyInPool
+        ? currentPool.filter((id) => id !== book.id)
+        : [...currentPool, book.id];
+
+      try {
+        const updated = await setSeriesCoverBooks(matched.id, nextPool);
+        setCoverVersion((v) => v + 1);
+        setSeriesDataVersion((v) => v + 1);
+        menuHistoryRef.current.entries = menuHistoryRef.current.entries.map(
+          (entry) =>
+            entry.kind === "series" && entry.series.id === updated.id
+              ? { ...entry, series: updated }
+              : entry
+        );
+        setSelectedSeries((prev) =>
+          prev && prev.id === updated.id ? updated : prev
+        );
+        await refreshSeries(activeCategory);
+        showClipboardToast(
+          alreadyInPool
+            ? "Removed from series thumbnails"
+            : nextPool.length >= 2
+              ? `Added to series thumbnails (${nextPool.length} selected)`
+              : "Series thumbnail updated"
+        );
+      } catch (err) {
+        console.error("Failed to update series thumbnails:", err);
+        showClipboardToast("Failed to update series thumbnails");
+      }
+    },
+    [
+      activeCategory,
+      findSeriesForBook,
+      refreshSeries,
+      showClipboardToast,
+    ]
+  );
+
+  const handleQuickSetSeriesStatus = useCallback(
+    async (series: SeriesSummary, status: "completed" | "unread") => {
+      try {
+        const updated = await updateSeriesMetadata({
+          seriesId: series.id,
+          name: series.name,
+          categorySlug: series.categorySlug,
+          applyAuthor: false,
+          applyDescription: false,
+          readingStatus: status,
+        });
+        setSeriesDataVersion((v) => v + 1);
+        setSelectedSeries((prev) =>
+          prev && prev.id === series.id ? updated : prev
+        );
+        await Promise.all([
+          refreshCategories(),
+          refreshSeries(activeCategory),
+          refreshBooks(activeCategory, activeShelfId, searchQuery, sortMode),
+          refreshLastActiveBook(),
+        ]);
+      } catch (err) {
+        console.error("Failed to update series status:", err);
+        showClipboardToast("Failed to update series");
+      }
+    },
+    [
+      activeCategory,
+      activeShelfId,
+      searchQuery,
+      sortMode,
+      refreshBooks,
+      refreshCategories,
+      refreshLastActiveBook,
+      refreshSeries,
+      showClipboardToast,
     ]
   );
 
@@ -1329,6 +1675,31 @@ export function App() {
           }
           onScanLibrary={() => void handleScanLibrary()}
           onOpenImport={handleOpenImport}
+          suwayomiOpen={suwayomiOpen}
+          suwayomiQueue={suwayomiQueue}
+          settings={settings}
+          onOpenSuwayomi={() => {
+            setSettingsOpen(false);
+            setStatsOpen(false);
+            setEditingBook(null);
+            setEditingSeries(null);
+            setSelectedSeries(null);
+            setSuwayomiOpen(true);
+          }}
+          onCloseSuwayomi={() => setSuwayomiOpen(false)}
+          onUpdateSettings={handleUpdateSettings}
+          onSuwayomiDownloaded={(result) => {
+            setLastScan(result.scan);
+            setCoverVersion((v) => v + 1);
+            setSeriesDataVersion((v) => v + 1);
+            void Promise.all([
+              refreshCategories(),
+              refreshSeries(activeCategory),
+              refreshShelves(),
+              refreshBooks(activeCategory, activeShelfId, searchQuery, sortMode),
+              refreshLastActiveBook(),
+            ]);
+          }}
           onCreateCategory={() => setFolderModal({ mode: "create", category: null })}
           onEditCategory={(cat) => setFolderModal({ mode: "edit", category: cat })}
           onRequestDeleteCategory={(cat) => setPendingDeleteCategory(cat)}
@@ -1340,20 +1711,29 @@ export function App() {
               refreshLastActiveBook(),
             ]);
           }}
+          onEditSeries={(series) => {
+            setSettingsOpen(false);
+            setStatsOpen(false);
+            setEditingBook(null);
+            setEditingSeries(series);
+          }}
           onEditBook={(book) => {
             setSettingsOpen(false);
             setStatsOpen(false);
+            setEditingSeries(null);
             setEditingBook(book);
           }}
           onOpenStats={() => {
             setSettingsOpen(false);
             setEditingBook(null);
+            setEditingSeries(null);
             setStatsOpen(true);
           }}
           onOpenFolder={handleOpenFolder}
           onOpenSettings={() => {
             setStatsOpen(false);
             setEditingBook(null);
+            setEditingSeries(null);
             setSettingsOpen(true);
           }}
           onOpenBook={handleOpenBook}
@@ -1425,6 +1805,17 @@ export function App() {
           onClose={() => setEditingBook(null)}
           onSaved={handleMetadataSaved}
           onDeleted={(bookId) => handleBookDeleted(bookId)}
+        />
+      )}
+
+      {editingSeries && (
+        <SeriesEditorDrawer
+          series={editingSeries}
+          categories={categories}
+          shelves={shelves}
+          coverVersion={coverVersion}
+          onClose={() => setEditingSeries(null)}
+          onSaved={handleSeriesUpdated}
         />
       )}
 
@@ -1617,8 +2008,13 @@ export function App() {
         onEditBook={(book) => {
           setSettingsOpen(false);
           setStatsOpen(false);
+          setEditingSeries(null);
           setEditingBook(book);
         }}
+        getSeriesThumbnailState={getSeriesThumbnailState}
+        onSetBookAsSeriesThumbnail={(book) =>
+          void handleSetBookAsSeriesThumbnail(book)
+        }
         onSetBookStatus={(book, status) =>
           void handleQuickSetBookStatus(book, status)
         }
@@ -1631,13 +2027,24 @@ export function App() {
         }}
         onSelectSeries={(series) => {
           setSurface("menu");
+          setSuwayomiOpen(false);
           setSelectedSeries(series);
         }}
+        onEditSeries={(series) => {
+          setSettingsOpen(false);
+          setStatsOpen(false);
+          setEditingBook(null);
+          setEditingSeries(series);
+        }}
+        onSetSeriesStatus={(series, status) =>
+          void handleQuickSetSeriesStatus(series, status)
+        }
         onAddSeriesToShelf={(shelfId, seriesId) =>
           void handleAddSeriesToShelf(shelfId, seriesId)
         }
         onSelectShelf={(shelfId) => {
           setSurface("menu");
+          setSuwayomiOpen(false);
           setSelectedSeries(null);
           setActiveShelfId(shelfId);
         }}
@@ -1645,6 +2052,7 @@ export function App() {
         onRequestDeleteShelf={(shelf) => setPendingDeleteShelf(shelf)}
         onSelectCategory={(slug) => {
           setSurface("menu");
+          setSuwayomiOpen(false);
           setSelectedSeries(null);
           setActiveShelfId(null);
           setActiveCategory(slug);
@@ -1656,6 +2064,7 @@ export function App() {
         onReaderToggleZenRail={() =>
           handleUpdateSettings({ zenRailAutoHide: !settings.zenRailAutoHide })
         }
+        onCopyMangaImage={handleCopyMangaImage}
         onBackToMenu={handleBackToMenu}
         onOpenImport={() => handleOpenImport()}
         onScanLibrary={() => void handleScanLibrary()}
@@ -1663,11 +2072,13 @@ export function App() {
         onOpenStats={() => {
           setSettingsOpen(false);
           setEditingBook(null);
+          setEditingSeries(null);
           setStatsOpen(true);
         }}
         onOpenSettings={() => {
           setStatsOpen(false);
           setEditingBook(null);
+          setEditingSeries(null);
           setSettingsOpen(true);
         }}
       />
@@ -1810,6 +2221,7 @@ export function App() {
                                   onClick={() => {
                                     setStatsOpen(false);
                                     setSurface("menu");
+                                    setSuwayomiOpen(false);
                                     setActiveShelfId(null);
                                     setActiveCategory("all");
                                     setSelectedSeries(matched);
@@ -1997,6 +2409,26 @@ export function App() {
             </div>
           </aside>
         </>
+      )}
+
+      {clipboardToast && (
+        <div
+          className="reader-toast"
+          role="status"
+          aria-live="polite"
+          style={
+            surface === "menu"
+              ? { left: "50%" }
+              : {
+                  ["--reader-rail-offset" as string]: settings.zenRailAutoHide
+                    ? "0px"
+                    : "48px",
+                }
+          }
+        >
+          <Check size={14} strokeWidth={2} aria-hidden="true" />
+          <span>{clipboardToast}</span>
+        </div>
       )}
     </div>
   );

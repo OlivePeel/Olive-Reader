@@ -954,7 +954,25 @@ mod tests {
         let version: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
             .expect("schema version");
-        assert_eq!(version, 4);
+        assert_eq!(version, 6);
+
+        let has_cover_book_col: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('series') WHERE name = 'cover_book_id'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check series.cover_book_id");
+        assert_eq!(has_cover_book_col, 1);
+
+        let has_cover_books_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'series_cover_books'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check series_cover_books table");
+        assert_eq!(has_cover_books_table, 1);
 
         // New `mode = 'file'` must now be accepted by CHECK constraint.
         let file_src = add_library_source(
@@ -967,5 +985,47 @@ mod tests {
         .expect("add file source");
         assert_eq!(file_src.mode, "file");
         assert_eq!(file_src.category_slug.as_deref(), Some("books"));
+    }
+
+    #[test]
+    fn migration_repairs_series_cover_schema_when_higher_version_exists() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("stale_v7.db");
+        let conn = Connection::open(&db_path).expect("open db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk on");
+
+        // Run normal migrations first, then simulate a DB created under the old prototype
+        // that recorded version 7 in schema_migrations without series.cover_book_id or series_cover_books.
+        migrations::run_migrations(&conn).expect("seed base schema");
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS series_cover_books;
+             ALTER TABLE series DROP COLUMN cover_book_id;
+             INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (7, '2026-12-27T00:49:25Z');",
+        )
+        .expect("simulate stale v7");
+
+        migrations::run_migrations(&conn).expect("repair migrations");
+
+        let has_cover_book_col: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('series') WHERE name = 'cover_book_id'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check cover_book_id");
+        assert_eq!(has_cover_book_col, 1);
+
+        let has_cover_books_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'series_cover_books'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check series_cover_books");
+        assert_eq!(has_cover_books_table, 1);
+
+        let series = crate::commands::library_manage::list_series_inner(&conn, None)
+            .expect("list_series_inner succeeds");
+        assert!(series.is_empty());
     }
 }

@@ -6,10 +6,11 @@ import {
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronLeft, ChevronRight, Info, X } from "lucide-react";
-import type { AppSettings, BookListItem } from "../../types/olive";
+import { Bookmark, ChevronLeft, ChevronRight, Info, X } from "lucide-react";
+import type { AppSettings, BookListItem, BookmarkDto } from "../../types/olive";
 import {
   getShortcutBinding,
   isModalOverlayOpen,
@@ -24,12 +25,14 @@ import {
   calculateWeightedBookProgressPercent,
   computeExactBookPageInfo,
   createCharRangeForOffset,
+  createCharRangeForSpan,
   estimateCharOffsetForSpread,
   estimateSpreadForCharOffset,
   findFirstCharOffsetForSpread,
   formatAnchor,
   loadCachedPageMap,
   measureCharOffsetSpreadIndex,
+  measureRangeCharOffsets,
   measureRenderedColumns,
   measureTargetSpreadIndex,
   parseAnchor,
@@ -37,6 +40,14 @@ import {
   saveCachedPageMap,
   type SpreadMetrics,
 } from "./paginator";
+import {
+  clampRangeToVisibleSpread,
+  extractRangeOverlayRects,
+  formatBookmarkExcerpt,
+  resolveTextRangeAtPoint,
+  type BookmarkPickUnit,
+  type OverlayRect,
+} from "./textBookmark";
 import {
   sanitizeBookHtml,
   type FootnoteContent,
@@ -127,12 +138,23 @@ export interface ReflowableChapterHtmlItem {
   html: string;
 }
 
+export interface ReflowableBookmarkPick {
+  anchor: string;
+  excerpt: string | null;
+  locationLabel: string;
+}
+
 export interface ReflowableReaderProps {
   book: BookListItem;
   settings: AppSettings;
   targetAnchor?: string | null;
   targetHref?: string | null;
   highlightQuery?: string | null;
+  bookmarks?: BookmarkDto[];
+  isPickingBookmark?: boolean;
+  flashBookmarkRequest?: { anchor: string; seq: number } | null;
+  onBookmarkPicked?: (pick: ReflowableBookmarkPick) => void;
+  onCancelBookmarkPick?: () => void;
   onProgressChange?: (progress: ReflowableProgressEvent) => void;
   onTocLoaded?: (
     toc: ReflowableTocItem[],
@@ -370,6 +392,11 @@ export function ReflowableReader({
   targetAnchor,
   targetHref,
   highlightQuery,
+  bookmarks,
+  isPickingBookmark,
+  flashBookmarkRequest,
+  onBookmarkPicked,
+  onCancelBookmarkPick,
   onProgressChange,
   onTocLoaded,
 }: ReflowableReaderProps) {
@@ -415,6 +442,21 @@ export function ReflowableReader({
   const [positionVersion, setPositionVersion] = useState(0);
   const [isContentRevealed, setIsContentRevealed] = useState(false);
   const [suppressTransformTransition, setSuppressTransformTransition] = useState(true);
+  const [pickUnit, setPickUnit] = useState<BookmarkPickUnit>("sentence");
+  const [hoverRects, setHoverRects] = useState<OverlayRect[]>([]);
+  const [savedBookmarkMarkers, setSavedBookmarkMarkers] = useState<
+    Array<{
+      id: number;
+      anchor: string;
+      rects: OverlayRect[];
+      firstRect: OverlayRect | null;
+    }>
+  >([]);
+  const [flashingAnchor, setFlashingAnchor] = useState<string | null>(null);
+  const isPickingBookmarkRef = useRef(Boolean(isPickingBookmark));
+  isPickingBookmarkRef.current = Boolean(isPickingBookmark);
+  const pickPointerDownRef = useRef<{ x: number; y: number } | null>(null);
+  const lastFlashedSeqRef = useRef<number>(-1);
 
   // Caches scoped to current book.
   const progressTrackRef = useRef<HTMLDivElement | null>(null);
@@ -904,7 +946,9 @@ export function ReflowableReader({
       kind: "charOffset",
       offset: parsed.charOffset,
       spreadHint:
-        parsed.spreadIndex !== undefined && parsed.totalSpreads !== undefined
+        parsed.endCharOffset === undefined &&
+        parsed.spreadIndex !== undefined &&
+        parsed.totalSpreads !== undefined
           ? { index: parsed.spreadIndex, totalSpreads: parsed.totalSpreads }
           : undefined,
     };
@@ -1002,6 +1046,7 @@ export function ReflowableReader({
 
     const remeasureForImage = () => {
       if (cancelled || activeBookIdRef.current !== bookId) return;
+      setPositionVersion((v) => v + 1);
       if (metrics.effectiveLayout === "scroll") return;
       const cols = measureRenderedColumns(colEl, metrics);
       const nextTotal = Math.max(1, Math.ceil(cols / metrics.columnsPerSpread));
@@ -1525,8 +1570,122 @@ export function ReflowableReader({
     spreadIndex,
   ]);
 
-  // Capture-phase Escape handler so footnote popups dismiss before ReaderShell closes the book.
+  // Reset pick unit to Sentence whenever entering pick mode.
   useEffect(() => {
+    if (isPickingBookmark) {
+      setPickUnit("sentence");
+    }
+  }, [isPickingBookmark]);
+
+  // Clear hover preview rectangles when pick mode exits or location/unit changes.
+  useEffect(() => {
+    setHoverRects([]);
+  }, [isPickingBookmark, chapterIndex, spreadIndex, pickUnit]);
+
+  // Trigger a brief highlight flash when saving or jumping to a passage bookmark.
+  useEffect(() => {
+    if (!flashBookmarkRequest) {
+      lastFlashedSeqRef.current = -1;
+      setFlashingAnchor(null);
+      return;
+    }
+    if (flashBookmarkRequest.seq === lastFlashedSeqRef.current) {
+      return;
+    }
+    const targetChapter = parseAnchor(flashBookmarkRequest.anchor)?.chapterIndex;
+    if (
+      loadingChapter ||
+      !isContentRevealed ||
+      !chapterPayload ||
+      (targetChapter !== undefined && chapterPayload.chapterIndex !== targetChapter)
+    ) {
+      return;
+    }
+    lastFlashedSeqRef.current = flashBookmarkRequest.seq;
+    setFlashingAnchor(flashBookmarkRequest.anchor);
+    const timer = window.setTimeout(() => {
+      setFlashingAnchor(null);
+    }, 1800);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [flashBookmarkRequest, loadingChapter, isContentRevealed, chapterPayload]);
+
+  // Project saved passage bookmarks for the active chapter onto the zero-reflow overlay layer.
+  useLayoutEffect(() => {
+    const colEl = columnsRef.current;
+    if (
+      !colEl ||
+      !chapterPayload ||
+      loadingChapter ||
+      chapterPayload.chapterIndex !== chapterIndex ||
+      !bookmarks ||
+      bookmarks.length === 0
+    ) {
+      setSavedBookmarkMarkers([]);
+      return;
+    }
+
+    const nextMarkers: Array<{
+      id: number;
+      anchor: string;
+      rects: OverlayRect[];
+      firstRect: OverlayRect | null;
+    }> = [];
+
+    for (const bm of bookmarks) {
+      const parsed = parseAnchor(bm.anchor);
+      if (
+        !parsed ||
+        parsed.chapterIndex !== chapterIndex ||
+        parsed.endCharOffset === undefined ||
+        parsed.endCharOffset <= parsed.charOffset
+      ) {
+        continue;
+      }
+      const range = createCharRangeForSpan(
+        colEl,
+        parsed.charOffset,
+        parsed.endCharOffset
+      );
+      if (!range) continue;
+      const rects = extractRangeOverlayRects(colEl, range, metrics, spreadIndex);
+      if (rects.length > 0) {
+        nextMarkers.push({
+          id: bm.id,
+          anchor: bm.anchor,
+          rects,
+          firstRect: rects[0],
+        });
+      }
+    }
+
+    setSavedBookmarkMarkers(nextMarkers);
+  }, [
+    bookmarks,
+    chapterIndex,
+    chapterPayload,
+    loadingChapter,
+    sanitized.html,
+    metrics,
+    spreadIndex,
+    positionVersion,
+    settings.fontFamily,
+    settings.fontSize,
+    settings.lineHeight,
+  ]);
+
+  // Capture-phase Escape handler so bookmark pick mode and footnote popups dismiss
+  // before ReaderShell closes the book.
+  useEffect(() => {
+    const handlePickEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !isPickingBookmarkRef.current) return;
+      if (isModalOverlayOpen({ includeReaderDrawer: true })) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      onCancelBookmarkPick?.();
+    };
+
     const handleFootnoteEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || !footnotePopupRef.current) return;
       if (isModalOverlayOpen({ includeReaderDrawer: true })) return;
@@ -1555,15 +1714,17 @@ export function ReflowableReader({
       setFootnotePopup(null);
     };
 
+    window.addEventListener("keydown", handlePickEscape, true);
     window.addEventListener("keydown", handleFootnoteEscape, true);
     window.addEventListener("pointerdown", handleOutsidePointerDown, true);
     window.addEventListener("resize", handleWindowResize);
     return () => {
+      window.removeEventListener("keydown", handlePickEscape, true);
       window.removeEventListener("keydown", handleFootnoteEscape, true);
       window.removeEventListener("pointerdown", handleOutsidePointerDown, true);
       window.removeEventListener("resize", handleWindowResize);
     };
-  }, []);
+  }, [onCancelBookmarkPick]);
 
   // Keyboard & mouse navigation shortcuts.
   useEffect(() => {
@@ -1577,6 +1738,9 @@ export function ReflowableReader({
     ];
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isPickingBookmarkRef.current) {
+        return;
+      }
       if (isModalOverlayOpen({ includeReaderDrawer: true })) {
         return;
       }
@@ -1624,6 +1788,7 @@ export function ReflowableReader({
     };
 
     const handleMouseDown = (event: MouseEvent) => {
+      if (isPickingBookmarkRef.current) return;
       if (event.button !== 3 && event.button !== 4) return;
       if (isModalOverlayOpen({ includeReaderDrawer: true })) return;
 
@@ -1814,6 +1979,10 @@ export function ReflowableReader({
 
   const handleProseClick = useCallback(
     (event: ReactMouseEvent<HTMLDivElement>) => {
+      if (isPickingBookmarkRef.current) {
+        event.preventDefault();
+        return;
+      }
       const target = event.target as HTMLElement | null;
       const anchor = target?.closest("a") as HTMLAnchorElement | null;
 
@@ -2005,6 +2174,212 @@ export function ReflowableReader({
     };
   }, [metrics, proseTypographyStyle, translateX]);
 
+  const commitPickedRange = useCallback(
+    (range: Range) => {
+      const colEl = columnsRef.current;
+      if (!manifest || !chapterPayload || !colEl) return;
+
+      const clamped = clampRangeToVisibleSpread(colEl, range, spreadIndex, metrics);
+      if (!clamped) return;
+
+      const offsets = measureRangeCharOffsets(colEl, clamped);
+      if (!offsets) return;
+
+      const overlayRects = extractRangeOverlayRects(colEl, clamped, metrics, spreadIndex);
+      const excerpt = formatBookmarkExcerpt(clamped.toString());
+      const anchor =
+        metrics.effectiveLayout === "scroll"
+          ? formatAnchor(chapterIndex, offsets.startOffset, undefined, offsets.endOffset)
+          : formatAnchor(
+              chapterIndex,
+              offsets.startOffset,
+              { spreadIndex, totalSpreads },
+              offsets.endOffset
+            );
+
+      let pageNum: number | null = null;
+      if (exactPageInfo) {
+        const firstRect = overlayRects[0];
+        if (
+          exactPageInfo.rightPage !== null &&
+          firstRect &&
+          firstRect.left >= metrics.columnWidthPx + metrics.columnGapPx / 2
+        ) {
+          pageNum = exactPageInfo.rightPage;
+        } else {
+          pageNum = exactPageInfo.leftPage;
+        }
+      }
+
+      const locationLabel =
+        displayChapterTitle && pageNum !== null
+          ? `${displayChapterTitle} — Page ${pageNum}`
+          : pageNum !== null
+            ? `Page ${pageNum}`
+            : displayChapterTitle || `Section ${chapterIndex + 1}`;
+
+      setHoverRects([]);
+      onBookmarkPicked?.({ anchor, excerpt, locationLabel });
+    },
+    [
+      chapterIndex,
+      chapterPayload,
+      displayChapterTitle,
+      exactPageInfo,
+      manifest,
+      metrics,
+      onBookmarkPicked,
+      spreadIndex,
+      totalSpreads,
+    ]
+  );
+
+  const handleProsePointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (!isPickingBookmark || !columnsRef.current) return;
+      if ((event.buttons & 1) === 1) {
+        setHoverRects([]);
+        return;
+      }
+      const range = resolveTextRangeAtPoint(
+        columnsRef.current,
+        event.clientX,
+        event.clientY,
+        pickUnit,
+        spreadIndex,
+        metrics
+      );
+      setHoverRects(
+        range
+          ? extractRangeOverlayRects(columnsRef.current, range, metrics, spreadIndex)
+          : []
+      );
+    },
+    [isPickingBookmark, metrics, pickUnit, spreadIndex]
+  );
+
+  const handleProsePointerLeave = useCallback(() => {
+    if (isPickingBookmark) {
+      setHoverRects([]);
+    }
+  }, [isPickingBookmark]);
+
+  const handleProsePointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (!isPickingBookmark || event.button !== 0) {
+        pickPointerDownRef.current = null;
+        return;
+      }
+      pickPointerDownRef.current = { x: event.clientX, y: event.clientY };
+    },
+    [isPickingBookmark]
+  );
+
+  const finishBookmarkPickPointerUp = useCallback(
+    (clientX: number, clientY: number) => {
+      const colEl = columnsRef.current;
+      const downPos = pickPointerDownRef.current;
+      pickPointerDownRef.current = null;
+      if (!isPickingBookmark || !colEl || !downPos) return;
+
+      const dragDist = Math.hypot(clientX - downPos.x, clientY - downPos.y);
+
+      const sel = window.getSelection();
+      if (
+        dragDist >= 5 &&
+        sel &&
+        !sel.isCollapsed &&
+        sel.rangeCount > 0 &&
+        sel.anchorNode &&
+        sel.focusNode &&
+        (colEl.contains(sel.anchorNode) || colEl.contains(sel.focusNode))
+      ) {
+        const pickedRange = sel.getRangeAt(0).cloneRange();
+        const colBounds = document.createRange();
+        colBounds.selectNodeContents(colEl);
+        if (pickedRange.compareBoundaryPoints(Range.START_TO_START, colBounds) < 0) {
+          pickedRange.setStart(colBounds.startContainer, colBounds.startOffset);
+        }
+        if (pickedRange.compareBoundaryPoints(Range.END_TO_END, colBounds) > 0) {
+          pickedRange.setEnd(colBounds.endContainer, colBounds.endOffset);
+        }
+        sel.removeAllRanges();
+        commitPickedRange(pickedRange);
+        return;
+      }
+
+      if (sel && !sel.isCollapsed) {
+        sel.removeAllRanges();
+      }
+
+      const range = resolveTextRangeAtPoint(
+        colEl,
+        clientX,
+        clientY,
+        pickUnit,
+        spreadIndex,
+        metrics
+      );
+      if (range) {
+        commitPickedRange(range);
+      }
+    },
+    [commitPickedRange, isPickingBookmark, metrics, pickUnit, spreadIndex]
+  );
+
+  useEffect(() => {
+    if (!isPickingBookmark) {
+      pickPointerDownRef.current = null;
+      return;
+    }
+
+    const onWindowPointerUp = (event: PointerEvent) => {
+      if (event.button !== 0 || pickPointerDownRef.current === null) return;
+      finishBookmarkPickPointerUp(event.clientX, event.clientY);
+    };
+
+    const onWindowPointerCancel = () => {
+      pickPointerDownRef.current = null;
+    };
+
+    window.addEventListener("pointerup", onWindowPointerUp);
+    window.addEventListener("pointercancel", onWindowPointerCancel);
+    return () => {
+      window.removeEventListener("pointerup", onWindowPointerUp);
+      window.removeEventListener("pointercancel", onWindowPointerCancel);
+    };
+  }, [finishBookmarkPickPointerUp, isPickingBookmark]);
+
+  const handleBookmarkWholePage = useCallback(() => {
+    if (!manifest || !chapterPayload) return;
+    const anchor =
+      metrics.effectiveLayout === "scroll"
+        ? formatAnchor(chapterIndex, currentCharOffsetRef.current)
+        : formatAnchor(chapterIndex, currentCharOffsetRef.current, {
+            spreadIndex,
+            totalSpreads,
+          });
+    const pageNum = exactPageInfo ? exactPageInfo.leftPage : null;
+    const locationLabel =
+      displayChapterTitle && pageNum !== null
+        ? `${displayChapterTitle} — Page ${pageNum}`
+        : pageNum !== null
+          ? `Page ${pageNum}`
+          : displayChapterTitle || `Section ${chapterIndex + 1}`;
+    setHoverRects([]);
+    onBookmarkPicked?.({ anchor, excerpt: null, locationLabel });
+  }, [
+    chapterIndex,
+    chapterPayload,
+    displayChapterTitle,
+    exactPageInfo,
+    manifest,
+    metrics.effectiveLayout,
+    onBookmarkPicked,
+    spreadIndex,
+    totalSpreads,
+  ]);
+
   const showLoadingOverlay =
     !errorMsg &&
     (loadingManifest || loadingChapter || (chapterCount > 0 && !isContentRevealed));
@@ -2014,9 +2389,61 @@ export function ReflowableReader({
 
   return (
     <div
-      className={`reflow-reader is-${metrics.effectiveLayout}`}
+      className={`reflow-reader is-${metrics.effectiveLayout} ${
+        isPickingBookmark ? "is-picking-bookmark" : ""
+      }`}
       data-book-format={book.format}
     >
+      {isPickingBookmark && (
+        <div
+          className="reflow-pick-bar"
+          role="region"
+          aria-label="Bookmark text selection mode"
+        >
+          <span className="reflow-pick-prompt">
+            <Bookmark size={14} strokeWidth={1.75} aria-hidden="true" />
+            Click the last read {pickUnit === "paragraph" ? "selection" : "sentence"} — or drag to select
+          </span>
+          <div className="reflow-pick-controls">
+            <div className="reflow-pick-segmented" role="group" aria-label="Pick unit">
+              <button
+                type="button"
+                className={`reflow-pick-seg-btn ${
+                  pickUnit === "sentence" ? "is-active" : ""
+                }`}
+                onClick={() => setPickUnit("sentence")}
+              >
+                Sentence
+              </button>
+              <button
+                type="button"
+                className={`reflow-pick-seg-btn ${
+                  pickUnit === "paragraph" ? "is-active" : ""
+                }`}
+                onClick={() => setPickUnit("paragraph")}
+              >
+                Selection
+              </button>
+            </div>
+            <button
+              type="button"
+              className="reflow-pick-action-btn"
+              onClick={handleBookmarkWholePage}
+            >
+              Whole Page
+            </button>
+            <button
+              type="button"
+              className="reflow-pick-action-btn"
+              onClick={() => onCancelBookmarkPick?.()}
+            >
+              <X size={13} strokeWidth={1.75} aria-hidden="true" />
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
       <div
         className={`reflow-stage-area ${
           metrics.effectiveLayout === "scroll" ? "is-scroll" : ""
@@ -2027,7 +2454,7 @@ export function ReflowableReader({
             type="button"
             className="reflow-outer-turn reflow-outer-turn-left"
             onClick={goPrev}
-            disabled={!canGoPrev || showLoadingOverlay}
+            disabled={!canGoPrev || showLoadingOverlay || Boolean(isPickingBookmark)}
             aria-label="Previous page"
             tabIndex={-1}
           />
@@ -2089,7 +2516,7 @@ export function ReflowableReader({
               type="button"
               className="reflow-edge-turn reflow-edge-turn-left"
               onClick={goPrev}
-              disabled={!canGoPrev || showLoadingOverlay}
+              disabled={!canGoPrev || showLoadingOverlay || Boolean(isPickingBookmark)}
               aria-label="Previous page"
               tabIndex={-1}
             >
@@ -2121,13 +2548,64 @@ export function ReflowableReader({
                       }`}
                       onScroll={handleScrollCanvas}
                     >
-                      <div
-                        ref={columnsRef}
-                        className="reflow-prose reflow-scroll-prose"
-                        style={columnDynamicStyle}
-                        onClick={handleProseClick}
-                        dangerouslySetInnerHTML={{ __html: sanitized.html }}
-                      />
+                      <div className="reflow-scroll-inner">
+                        <div
+                          ref={columnsRef}
+                          className="reflow-prose reflow-scroll-prose"
+                          style={columnDynamicStyle}
+                          onClick={handleProseClick}
+                          onPointerDown={handleProsePointerDown}
+                          onPointerMove={handleProsePointerMove}
+                          onPointerLeave={handleProsePointerLeave}
+                          dangerouslySetInnerHTML={{ __html: sanitized.html }}
+                        />
+                        <div className="reflow-bookmark-layer" aria-hidden="true">
+                          {savedBookmarkMarkers.map((marker) => {
+                            const isFlashing = marker.anchor === flashingAnchor;
+                            return (
+                              <div key={marker.id}>
+                                {marker.rects.map((r, i) => (
+                                  <span
+                                    key={i}
+                                    className={`reflow-bookmark-rect ${
+                                      isFlashing ? "is-flash" : ""
+                                    }`}
+                                    style={{
+                                      left: `${r.left}px`,
+                                      top: `${r.top}px`,
+                                      width: `${r.width}px`,
+                                      height: `${r.height}px`,
+                                    }}
+                                  />
+                                ))}
+                                {marker.firstRect && (
+                                  <span
+                                    className="reflow-bookmark-notch"
+                                    style={{
+                                      left: `${Math.max(0, marker.firstRect.left - 8)}px`,
+                                      top: `${marker.firstRect.top}px`,
+                                      height: `${marker.firstRect.height}px`,
+                                    }}
+                                  />
+                                )}
+                              </div>
+                            );
+                          })}
+                          {isPickingBookmark &&
+                            hoverRects.map((r, i) => (
+                              <span
+                                key={`hover-${i}`}
+                                className="reflow-pick-hover-rect"
+                                style={{
+                                  left: `${r.left}px`,
+                                  top: `${r.top}px`,
+                                  width: `${r.width}px`,
+                                  height: `${r.height}px`,
+                                }}
+                              />
+                            ))}
+                        </div>
+                      </div>
                     </div>
                   ) : (
                     <div
@@ -2150,8 +2628,57 @@ export function ReflowableReader({
                           }`}
                           style={columnDynamicStyle}
                           onClick={handleProseClick}
+                          onPointerDown={handleProsePointerDown}
+                          onPointerMove={handleProsePointerMove}
+                          onPointerLeave={handleProsePointerLeave}
                           dangerouslySetInnerHTML={{ __html: sanitized.html }}
                         />
+                        <div className="reflow-bookmark-layer" aria-hidden="true">
+                          {savedBookmarkMarkers.map((marker) => {
+                            const isFlashing = marker.anchor === flashingAnchor;
+                            return (
+                              <div key={marker.id}>
+                                {marker.rects.map((r, i) => (
+                                  <span
+                                    key={i}
+                                    className={`reflow-bookmark-rect ${
+                                      isFlashing ? "is-flash" : ""
+                                    }`}
+                                    style={{
+                                      left: `${r.left}px`,
+                                      top: `${r.top}px`,
+                                      width: `${r.width}px`,
+                                      height: `${r.height}px`,
+                                    }}
+                                  />
+                                ))}
+                                {marker.firstRect && (
+                                  <span
+                                    className="reflow-bookmark-notch"
+                                    style={{
+                                      left: `${Math.max(0, marker.firstRect.left - 8)}px`,
+                                      top: `${marker.firstRect.top}px`,
+                                      height: `${marker.firstRect.height}px`,
+                                    }}
+                                  />
+                                )}
+                              </div>
+                            );
+                          })}
+                          {isPickingBookmark &&
+                            hoverRects.map((r, i) => (
+                              <span
+                                key={`hover-${i}`}
+                                className="reflow-pick-hover-rect"
+                                style={{
+                                  left: `${r.left}px`,
+                                  top: `${r.top}px`,
+                                  width: `${r.width}px`,
+                                  height: `${r.height}px`,
+                                }}
+                              />
+                            ))}
+                        </div>
                       </div>
                     </div>
                   )
@@ -2178,7 +2705,7 @@ export function ReflowableReader({
               type="button"
               className="reflow-edge-turn reflow-edge-turn-right"
               onClick={goNext}
-              disabled={!canGoNext || showLoadingOverlay}
+              disabled={!canGoNext || showLoadingOverlay || Boolean(isPickingBookmark)}
               aria-label="Next page"
               tabIndex={-1}
             >
@@ -2192,7 +2719,7 @@ export function ReflowableReader({
             type="button"
             className="reflow-outer-turn reflow-outer-turn-right"
             onClick={goNext}
-            disabled={!canGoNext || showLoadingOverlay}
+            disabled={!canGoNext || showLoadingOverlay || Boolean(isPickingBookmark)}
             aria-label="Next page"
             tabIndex={-1}
           />

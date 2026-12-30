@@ -28,6 +28,14 @@ pub fn run(paths: PortablePaths) {
         }
     };
 
+    let stale_cache_reclaimed = commands::suwayomi_runtime::clear_suwayomi_manga_cache(&paths);
+    if stale_cache_reclaimed > 0 {
+        logging::info(&format!(
+            "Cleared {:.1} MB of stale Suwayomi manga-cache on startup.",
+            stale_cache_reclaimed as f64 / (1024.0 * 1024.0)
+        ));
+    }
+
     if let Ok(summary) = library::scanner::scan_library(&paths, &conn) {
         logging::info(&format!(
             "Initial scan: total={} added={} updated={}",
@@ -41,7 +49,13 @@ pub fn run(paths: PortablePaths) {
     let state = AppState {
         paths,
         db: Arc::new(Mutex::new(conn)),
-        settings: Mutex::new(initial_settings),
+        settings: Arc::new(Mutex::new(initial_settings)),
+        suwayomi_runtime: Arc::new(Mutex::new(
+            commands::suwayomi_runtime::SuwayomiRuntimeState::default(),
+        )),
+        suwayomi_queue: Arc::new(Mutex::new(
+            commands::suwayomi::SuwayomiDownloadQueueState::default(),
+        )),
     };
 
     tauri::Builder::default()
@@ -66,6 +80,8 @@ pub fn run(paths: PortablePaths) {
             // Manga & Comic engine (Phase 1)
             commands::manga::open_manga_book,
             commands::manga::read_manga_page,
+            commands::manga::copy_manga_page_to_clipboard,
+            commands::manga::copy_png_bytes_to_clipboard,
             // Reflowable Book engine (Phase 2)
             commands::book::open_reflowable_book,
             commands::book::get_reflowable_chapter,
@@ -83,6 +99,10 @@ pub fn run(paths: PortablePaths) {
             commands::library_manage::delete_book,
             commands::library_manage::list_series,
             commands::library_manage::list_series_books,
+            commands::library_manage::get_series_metadata_details,
+            commands::library_manage::update_series_metadata,
+            commands::library_manage::set_series_cover_book,
+            commands::library_manage::set_series_cover_books,
             commands::library_manage::list_books_by_ids,
             commands::library_manage::get_next_in_series,
             commands::library_manage::list_shelves,
@@ -114,6 +134,27 @@ pub fn run(paths: PortablePaths) {
             commands::annotations::record_reading_session,
             commands::annotations::get_reading_stats,
             commands::annotations::export_annotations,
+            // Suwayomi-Server client (bundled portable engine or external server)
+            commands::suwayomi::suwayomi_test_connection,
+            commands::suwayomi::suwayomi_list_sources,
+            commands::suwayomi::suwayomi_search_manga,
+            commands::suwayomi::suwayomi_get_manga_details,
+            commands::suwayomi::suwayomi_fetch_thumbnail,
+            commands::suwayomi::suwayomi_download_chapters,
+            commands::suwayomi::suwayomi_enqueue_downloads,
+            commands::suwayomi::suwayomi_get_download_queue,
+            commands::suwayomi::suwayomi_cancel_queued_download,
+            commands::suwayomi::suwayomi_cancel_all_queued_downloads,
+            commands::suwayomi::suwayomi_clear_finished_downloads,
+            commands::suwayomi::suwayomi_get_extension_repos,
+            commands::suwayomi::suwayomi_set_extension_repos,
+            commands::suwayomi::suwayomi_list_extensions,
+            commands::suwayomi::suwayomi_toggle_extension,
+            commands::suwayomi_runtime::suwayomi_runtime_status,
+            commands::suwayomi_runtime::suwayomi_install_bundled,
+            commands::suwayomi_runtime::suwayomi_start_bundled,
+            commands::suwayomi_runtime::suwayomi_stop_bundled,
+            commands::suwayomi_runtime::suwayomi_uninstall_bundled,
         ])
         .setup(move |app| {
             // Create the single main window explicitly with an isolated data_directory
@@ -129,6 +170,13 @@ pub fn run(paths: PortablePaths) {
             let _ = window.show();
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Olive Reader");
+        .build(tauri::generate_context!())
+        .expect("error while building Olive Reader")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<AppState>();
+                commands::suwayomi_runtime::stop_bundled_sync(&state.suwayomi_runtime);
+                let _ = commands::suwayomi_runtime::clear_suwayomi_manga_cache(&state.paths);
+            }
+        });
 }

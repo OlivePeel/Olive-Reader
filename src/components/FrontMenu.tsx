@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type DragEvent as ReactDragEvent,
@@ -23,13 +24,16 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Server,
   Settings,
   Trash2,
 } from "lucide-react";
 import { CategoryIcon } from "../lib/categoryIcons";
 import { formatFileSize, getBookCoverUrl } from "../lib/ipc";
+import { pickSeriesThumbnailForLoad } from "../lib/seriesThumbnail";
 import {
   LIBRARY_CARD_SIZE_OPTIONS,
+  type AppSettings,
   type BookListItem,
   type CategorySummary,
   type LibraryCardSize,
@@ -39,10 +43,13 @@ import {
   SeriesSummary,
   ShelfSummary,
   SortMode,
+  type SuwayomiBatchDownloadResult,
+  type SuwayomiDownloadQueueSnapshot,
   ViewMode,
 } from "../types/olive";
 import type { ContextMenuTarget } from "./AppContextMenu";
 import { SeriesView } from "./SeriesView";
+import { SuwayomiView } from "./SuwayomiView";
 
 interface FrontMenuProps {
   paths: PortablePathsDto | null;
@@ -84,10 +91,18 @@ interface FrontMenuProps {
   onLibraryCardSizeChange: (size: LibraryCardSize) => void;
   onScanLibrary: () => void;
   onOpenImport: (initialPaths?: string[], preferredCategoryFolder?: string) => void;
+  suwayomiOpen: boolean;
+  suwayomiQueue: SuwayomiDownloadQueueSnapshot | null;
+  settings: AppSettings;
+  onOpenSuwayomi: () => void;
+  onCloseSuwayomi: () => void;
+  onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onSuwayomiDownloaded: (result: SuwayomiBatchDownloadResult) => void;
   onCreateCategory: () => void;
   onEditCategory: (category: CategorySummary) => void;
   onRequestDeleteCategory: (category: CategorySummary) => void;
   onSeriesProgressUpdated?: () => void;
+  onEditSeries?: (series: SeriesSummary) => void;
   onEditBook: (book: BookListItem) => void;
   onOpenStats: () => void;
   onOpenFolder: (target: PortableFolderTarget) => void;
@@ -132,10 +147,18 @@ export function FrontMenu({
   onLibraryCardSizeChange,
   onScanLibrary,
   onOpenImport,
+  suwayomiOpen,
+  suwayomiQueue,
+  settings,
+  onOpenSuwayomi,
+  onCloseSuwayomi,
+  onUpdateSettings,
+  onSuwayomiDownloaded,
   onCreateCategory,
   onEditCategory,
   onRequestDeleteCategory,
   onSeriesProgressUpdated,
+  onEditSeries,
   onEditBook,
   onOpenStats,
   onOpenFolder,
@@ -208,6 +231,15 @@ export function FrontMenu({
     setFailedCoverIds({});
   }, [coverVersion, lastScan]);
 
+  // Pick a rotating cover for each multi-thumbnail series whenever seriesList reloads.
+  const pickedSeriesCovers = useMemo(() => {
+    const map: Record<number, number | null> = {};
+    for (const s of seriesList) {
+      map[s.id] = pickSeriesThumbnailForLoad(s);
+    }
+    return map;
+  }, [seriesList]);
+
   const markCoverFailed = (bookId: number) => {
     setFailedCoverIds((prev) =>
       prev[bookId] ? prev : { ...prev, [bookId]: true }
@@ -278,11 +310,15 @@ export function FrontMenu({
           <button
             type="button"
             className={`rail-item ${
-              activeShelfId === null && activeCategory === "all" && !selectedSeries
+              activeShelfId === null &&
+              activeCategory === "all" &&
+              !selectedSeries &&
+              !suwayomiOpen
                 ? "is-active"
                 : ""
             }`}
             onClick={() => {
+              onCloseSuwayomi();
               onSelectSeries(null);
               onSelectShelf(null);
               onSelectCategory("all");
@@ -300,11 +336,13 @@ export function FrontMenu({
             className={`rail-item ${
               activeShelfId === null &&
               activeCategory === "continue" &&
-              !selectedSeries
+              !selectedSeries &&
+              !suwayomiOpen
                 ? "is-active"
                 : ""
             }`}
             onClick={() => {
+              onCloseSuwayomi();
               onSelectSeries(null);
               onSelectShelf(null);
               onSelectCategory("continue");
@@ -317,23 +355,52 @@ export function FrontMenu({
             <span className="rail-item-count">{continueItems.length}</span>
           </button>
 
-          <div className="rail-section-head">
-            <span className="rail-section-label">Library Folders</span>
-            <button
-              type="button"
-              className="rail-mini-btn"
-              title="Create Library Folder"
-              aria-label="Create library folder"
-              onClick={onCreateCategory}
-            >
-              <Plus size={12} strokeWidth={2} aria-hidden="true" />
-            </button>
-          </div>
-          {categories.map((cat) => {
+          <button
+            type="button"
+            className={`rail-item ${suwayomiOpen ? "is-active" : ""}`}
+            onClick={() => {
+              onSelectSeries(null);
+              onOpenSuwayomi();
+            }}
+          >
+            <span className="rail-item-left">
+              <Server size={15} strokeWidth={1.75} aria-hidden="true" />
+              <span className="rail-item-label">Suwayomi</span>
+            </span>
+            {suwayomiQueue && suwayomiQueue.isScanning ? (
+              <span className="rail-item-count" title="Auto-rescanning library">
+                Scan
+              </span>
+            ) : suwayomiQueue &&
+              suwayomiQueue.activeCount + suwayomiQueue.queuedCount > 0 ? (
+              <span
+                className="rail-item-count"
+                title={`${suwayomiQueue.activeCount + suwayomiQueue.queuedCount} download(s) active or queued`}
+              >
+                {suwayomiQueue.activeCount + suwayomiQueue.queuedCount}
+              </span>
+            ) : null}
+          </button>
+
+          <div className="rail-section">
+            <div className="rail-section-head">
+              <span className="rail-section-label">Library Folders</span>
+              <button
+                type="button"
+                className="rail-mini-btn"
+                title="Create Library Folder"
+                aria-label="Create library folder"
+                onClick={onCreateCategory}
+              >
+                <Plus size={12} strokeWidth={2} aria-hidden="true" />
+              </button>
+            </div>
+            {categories.map((cat) => {
             const isActive =
               activeShelfId === null &&
               activeCategory === cat.slug &&
-              !selectedSeries;
+              !selectedSeries &&
+              !suwayomiOpen;
             return (
               <div
                 key={cat.id}
@@ -349,6 +416,7 @@ export function FrontMenu({
                   className="rail-shelf-select"
                   title={cat.name}
                   onClick={() => {
+                    onCloseSuwayomi();
                     onSelectSeries(null);
                     onSelectShelf(null);
                     onSelectCategory(cat.slug);
@@ -393,19 +461,21 @@ export function FrontMenu({
               </div>
             );
           })}
-
-          <div className="rail-section-head">
-            <span className="rail-section-label">Custom Shelves</span>
-            <button
-              type="button"
-              className="rail-mini-btn"
-              title="Create Custom Shelf"
-              aria-label="Create custom shelf"
-              onClick={() => setAddingShelf((prev) => !prev)}
-            >
-              <Plus size={12} strokeWidth={2} aria-hidden="true" />
-            </button>
           </div>
+
+          <div className={`rail-section${addingShelf ? " is-open" : ""}`}>
+            <div className="rail-section-head">
+              <span className="rail-section-label">Custom Shelves</span>
+              <button
+                type="button"
+                className="rail-mini-btn"
+                title="Create Custom Shelf"
+                aria-label="Create custom shelf"
+                onClick={() => setAddingShelf((prev) => !prev)}
+              >
+                <Plus size={12} strokeWidth={2} aria-hidden="true" />
+              </button>
+            </div>
 
           {addingShelf && (
             <>
@@ -459,7 +529,7 @@ export function FrontMenu({
                 <div key={shelf.id} className="rail-shelf-group">
                   <div
                     className={`rail-shelf-row${
-                      activeShelfId === shelf.id && !selectedSeries
+                      activeShelfId === shelf.id && !selectedSeries && !suwayomiOpen
                         ? " is-active"
                         : ""
                     }${isDropTarget ? " is-drop-target" : ""}`}
@@ -480,6 +550,7 @@ export function FrontMenu({
                       type="button"
                       className="rail-shelf-select"
                       onClick={() => {
+                        onCloseSuwayomi();
                         onSelectSeries(null);
                         onSelectShelf(shelf.id);
                       }}
@@ -546,6 +617,7 @@ export function FrontMenu({
               );
             })
           )}
+          </div>
         </nav>
 
         <div className="desk-rail-footer">
@@ -596,6 +668,7 @@ export function FrontMenu({
               aria-label="Search library"
               value={searchQuery}
               onChange={(e) => {
+                if (suwayomiOpen) onCloseSuwayomi();
                 if (selectedSeries) onSelectSeries(null);
                 onSearchChange(e.target.value);
               }}
@@ -731,10 +804,19 @@ export function FrontMenu({
 
         <div
           className={`desk-content olive-scroll${
-            selectedSeries ? " is-series-view" : ""
+            selectedSeries || suwayomiOpen ? " is-series-view" : ""
           }`}
         >
-          {selectedSeries ? (
+          {suwayomiOpen ? (
+            <SuwayomiView
+              settings={settings}
+              categories={categories}
+              queueSnapshot={suwayomiQueue}
+              onUpdateSettings={onUpdateSettings}
+              onBack={onCloseSuwayomi}
+              onDownloaded={onSuwayomiDownloaded}
+            />
+          ) : selectedSeries ? (
             <SeriesView
               series={selectedSeries}
               viewMode={viewMode}
@@ -743,6 +825,7 @@ export function FrontMenu({
               onBack={() => onSelectSeries(null)}
               onOpenBook={onOpenBook}
               onEditBook={onEditBook}
+              onEditSeries={onEditSeries}
               onProgressUpdated={onSeriesProgressUpdated}
               onOpenContextMenu={onOpenContextMenu}
             />
@@ -887,7 +970,8 @@ export function FrontMenu({
                   <h2 className="section-heading">Series</h2>
                   <div className="series-strip">
                     {seriesList.map((series) => {
-                      const coverBookId = series.coverBookId;
+                      const coverBookId =
+                        pickedSeriesCovers[series.id] ?? series.coverBookId;
                       const showCover =
                         coverBookId !== null && !failedCoverIds[coverBookId];
                       const pct = Math.min(
@@ -906,7 +990,11 @@ export function FrontMenu({
                           }}
                           onClick={() => onSelectSeries(series)}
                         >
-                          <div className="series-card-thumb">
+                          <div
+                            className="series-card-thumb"
+                            data-kind={series.categoryKind}
+                          >
+                            <span className="series-card-badge">SERIES</span>
                             {showCover && coverBookId !== null ? (
                               <img
                                 src={getBookCoverUrl(coverBookId, coverVersion)}
@@ -915,7 +1003,7 @@ export function FrontMenu({
                               />
                             ) : (
                               <Layers
-                                size={18}
+                                size={28}
                                 strokeWidth={1.75}
                                 style={{ color: "var(--ink-secondary)" }}
                                 aria-hidden="true"

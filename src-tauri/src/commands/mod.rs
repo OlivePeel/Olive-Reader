@@ -2,12 +2,14 @@ pub mod annotations;
 pub mod book;
 pub mod library_manage;
 pub mod manga;
+pub mod suwayomi;
+pub mod suwayomi_runtime;
 
 use crate::db::{
     list_books as db_list_books, list_categories_with_counts, BookListItem, BookListQuery,
     CategorySummary,
 };
-use crate::library::scanner::{scan_library as run_scan, ScanSummary};
+use crate::library::scanner::{scan_library_with_mutex, ScanSummary};
 use crate::logging;
 use crate::portable::{PortablePaths, PortablePathsDto};
 use crate::settings::AppSettings;
@@ -19,7 +21,9 @@ use tauri::State;
 pub struct AppState {
     pub paths: PortablePaths,
     pub db: Arc<Mutex<Connection>>,
-    pub settings: Mutex<AppSettings>,
+    pub settings: Arc<Mutex<AppSettings>>,
+    pub suwayomi_runtime: Arc<Mutex<suwayomi_runtime::SuwayomiRuntimeState>>,
+    pub suwayomi_queue: Arc<Mutex<suwayomi::SuwayomiDownloadQueueState>>,
 }
 
 #[tauri::command]
@@ -63,8 +67,7 @@ pub async fn scan_library(state: State<'_, AppState>) -> Result<ScanSummary, Str
     let paths = state.paths.clone();
     let db = Arc::clone(&state.db);
     let summary = tauri::async_runtime::spawn_blocking(move || {
-        let guard = db.lock().map_err(|_| "database lock poisoned".to_string())?;
-        run_scan(&paths, &guard).map_err(|e| e.to_string())
+        scan_library_with_mutex(&paths, &db).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("scan task failed: {e}"))??;

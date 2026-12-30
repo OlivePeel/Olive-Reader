@@ -177,6 +177,19 @@ pub fn save_reading_progress_impl(
     progress_percent: f64,
     progress_anchor: Option<String>,
 ) -> Result<ReadingProgressDto, String> {
+    let existing: Option<(String, f64, Option<String>)> = conn
+        .query_row(
+            "SELECT reading_status, progress_percent, progress_anchor FROM books WHERE id = ?1",
+            params![book_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| format!("failed to read current reading progress: {e}"))?;
+
+    let Some((existing_status, existing_pct, existing_anchor)) = existing else {
+        return Err(format!("book not found: {book_id}"));
+    };
+
     let clamped = if progress_percent.is_finite() {
         progress_percent.clamp(0.0, 100.0)
     } else {
@@ -186,22 +199,37 @@ pub fn save_reading_progress_impl(
     let anchor = normalize_optional_text(progress_anchor);
     let now = Utc::now().to_rfc3339();
 
-    let updated = conn
-        .execute(
+    if existing_status.eq_ignore_ascii_case("completed") && status != "completed" {
+        let kept_pct = existing_pct.max(100.0);
+        conn.execute(
             "UPDATE books
-             SET reading_status = ?1,
-                 progress_percent = ?2,
-                 progress_anchor = COALESCE(?3, progress_anchor),
-                 last_read_at = ?4,
-                 updated_at = ?4
-             WHERE id = ?5",
-            params![status, clamped, anchor, now, book_id],
+             SET last_read_at = ?1,
+                 updated_at = ?1
+             WHERE id = ?2",
+            params![now, book_id],
         )
-        .map_err(|e| format!("failed to save reading progress: {e}"))?;
+        .map_err(|e| format!("failed to update last_read_at for completed book: {e}"))?;
 
-    if updated == 0 {
-        return Err(format!("book not found: {book_id}"));
+        return Ok(ReadingProgressDto {
+            book_id,
+            reading_status: "completed".to_string(),
+            progress_percent: kept_pct,
+            progress_anchor: existing_anchor,
+            last_read_at: now,
+        });
     }
+
+    conn.execute(
+        "UPDATE books
+         SET reading_status = ?1,
+             progress_percent = ?2,
+             progress_anchor = COALESCE(?3, progress_anchor),
+             last_read_at = ?4,
+             updated_at = ?4
+         WHERE id = ?5",
+        params![status, clamped, anchor, now, book_id],
+    )
+    .map_err(|e| format!("failed to save reading progress: {e}"))?;
 
     let stored_anchor: Option<String> = conn
         .query_row(
@@ -1033,6 +1061,34 @@ mod tests {
         assert!(list_bookmarks_impl(&conn, book_id)
             .expect("list empty")
             .is_empty());
+    }
+
+    #[test]
+    fn save_reading_progress_preserves_completed_status_on_earlier_page() {
+        let (_tmp, _paths, conn, book_id) = setup_test_env();
+
+        let completed = save_reading_progress_impl(
+            &conn,
+            book_id,
+            "completed",
+            100.0,
+            Some("page:19".to_string()),
+        )
+        .expect("mark completed");
+        assert_eq!(completed.reading_status, "completed");
+        assert!((completed.progress_percent - 100.0).abs() < 0.001);
+
+        let revisited = save_reading_progress_impl(
+            &conn,
+            book_id,
+            "reading",
+            20.0,
+            Some("page:3".to_string()),
+        )
+        .expect("revisit earlier page");
+        assert_eq!(revisited.reading_status, "completed");
+        assert!((revisited.progress_percent - 100.0).abs() < 0.001);
+        assert_eq!(revisited.progress_anchor.as_deref(), Some("page:19"));
     }
 
     #[test]

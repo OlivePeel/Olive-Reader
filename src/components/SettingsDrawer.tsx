@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   Bookmark,
   Check,
@@ -9,6 +10,7 @@ import {
   FolderPlus,
   Pencil,
   Plus,
+  Server,
   Trash2,
   X,
 } from "lucide-react";
@@ -16,8 +18,16 @@ import { CategoryIcon } from "../lib/categoryIcons";
 import {
   addLibrarySource,
   createCustomCategory,
+  formatFileSize,
+  isTauriRuntime,
   pickFolderDialog,
   removeLibrarySource,
+  suwayomiInstallBundled,
+  suwayomiRuntimeStatus,
+  suwayomiStartBundled,
+  suwayomiStopBundled,
+  suwayomiTestConnection,
+  suwayomiUninstallBundled,
   toggleLibrarySource,
 } from "../lib/ipc";
 import { ShortcutEditor } from "./ShortcutEditor";
@@ -32,6 +42,9 @@ import {
   type PortableFolderTarget,
   type PortablePathsDto,
   type ShelfSummary,
+  type SuwayomiMode,
+  type SuwayomiRuntimeProgressEvent,
+  type SuwayomiRuntimeStatus,
   type ThemeId,
 } from "../types/olive";
 
@@ -130,6 +143,151 @@ export function SettingsDrawer({
   const [newShelfName, setNewShelfName] = useState("");
   const [creatingShelf, setCreatingShelf] = useState(false);
   const [shelfError, setShelfError] = useState<string | null>(null);
+
+  const [suwayomiUrlInput, setSuwayomiUrlInput] = useState(settings.suwayomiUrl);
+  const [suwayomiUserInput, setSuwayomiUserInput] = useState(settings.suwayomiUsername);
+  const [suwayomiPassInput, setSuwayomiPassInput] = useState(settings.suwayomiPassword);
+  const [suwayomiBusy, setSuwayomiBusy] = useState(false);
+  const [suwayomiStatus, setSuwayomiStatus] = useState<string | null>(null);
+  const [suwayomiError, setSuwayomiError] = useState<string | null>(null);
+  const [runtimeStatus, setRuntimeStatus] = useState<SuwayomiRuntimeStatus | null>(null);
+  const [runtimeProgress, setRuntimeProgress] =
+    useState<SuwayomiRuntimeProgressEvent | null>(null);
+
+  useEffect(() => {
+    setSuwayomiUrlInput(settings.suwayomiUrl);
+    setSuwayomiUserInput(settings.suwayomiUsername);
+    setSuwayomiPassInput(settings.suwayomiPassword);
+  }, [settings.suwayomiUrl, settings.suwayomiUsername, settings.suwayomiPassword]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    suwayomiRuntimeStatus()
+      .then((st) => {
+        if (!cancelled) setRuntimeStatus(st);
+      })
+      .catch(() => {});
+
+    let unlisten: (() => void) | null = null;
+    listen<SuwayomiRuntimeProgressEvent>("suwayomi-runtime-progress", (event) => {
+      if (!cancelled) setRuntimeProgress(event.payload);
+    })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  const handleInstallBundled = async () => {
+    setSuwayomiBusy(true);
+    setSuwayomiError(null);
+    setSuwayomiStatus(null);
+    setRuntimeProgress(null);
+    try {
+      const st = await suwayomiInstallBundled();
+      setRuntimeStatus(st);
+      setSuwayomiStatus(
+        st.version
+          ? `Built-in Suwayomi ${st.version} installed and running.`
+          : "Built-in Suwayomi installed and running."
+      );
+    } catch (err) {
+      setSuwayomiError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSuwayomiBusy(false);
+    }
+  };
+
+  const handleStartBundled = async () => {
+    setSuwayomiBusy(true);
+    setSuwayomiError(null);
+    setSuwayomiStatus(null);
+    try {
+      const st = await suwayomiStartBundled();
+      setRuntimeStatus(st);
+      setSuwayomiStatus(`Running locally at ${st.url ?? "127.0.0.1"}.`);
+    } catch (err) {
+      setSuwayomiError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSuwayomiBusy(false);
+    }
+  };
+
+  const handleStopBundled = async () => {
+    setSuwayomiBusy(true);
+    setSuwayomiError(null);
+    setSuwayomiStatus(null);
+    try {
+      const st = await suwayomiStopBundled();
+      setRuntimeStatus(st);
+      setSuwayomiStatus("Built-in engine stopped.");
+    } catch (err) {
+      setSuwayomiError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSuwayomiBusy(false);
+    }
+  };
+
+  const handleRemoveBundled = async () => {
+    setSuwayomiBusy(true);
+    setSuwayomiError(null);
+    setSuwayomiStatus(null);
+    setRuntimeProgress(null);
+    try {
+      const st = await suwayomiUninstallBundled();
+      setRuntimeStatus(st);
+      setSuwayomiStatus("Removed built-in engine from ./data/suwayomi/.");
+    } catch (err) {
+      setSuwayomiError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSuwayomiBusy(false);
+    }
+  };
+
+  const handleTestSuwayomi = async () => {
+    const cleanUrl = suwayomiUrlInput.trim().replace(/\/+$/, "");
+    const cleanUser = suwayomiUserInput.trim();
+    setSuwayomiBusy(true);
+    setSuwayomiError(null);
+    setSuwayomiStatus(null);
+    try {
+      const info = await suwayomiTestConnection({
+        serverUrl: cleanUrl,
+        username: cleanUser,
+        password: suwayomiPassInput,
+      });
+      onUpdateSettings({
+        suwayomiUrl: cleanUrl,
+        suwayomiUsername: cleanUser,
+        suwayomiPassword: suwayomiPassInput,
+      });
+      setSuwayomiStatus(`Connected to ${info.name} v${info.version}`);
+    } catch (err) {
+      setSuwayomiError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSuwayomiBusy(false);
+    }
+  };
+
+  const handleClearSuwayomi = () => {
+    setSuwayomiUrlInput("");
+    setSuwayomiUserInput("");
+    setSuwayomiPassInput("");
+    setSuwayomiStatus(null);
+    setSuwayomiError(null);
+    onUpdateSettings({
+      suwayomiUrl: "",
+      suwayomiUsername: "",
+      suwayomiPassword: "",
+    });
+  };
 
   useEffect(() => {
     if (sourceCategorySlug === CREATE_NEW_FOLDER_SENTINEL) return;
@@ -665,6 +823,238 @@ export function SettingsDrawer({
                   </div>
                 </div>
               ))
+            )}
+          </div>
+
+          <div className="control-group">
+            <div className="control-label">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Server size={13} strokeWidth={1.75} aria-hidden="true" />
+                Suwayomi Server
+              </span>
+            </div>
+
+            <div
+              className="segmented"
+              role="group"
+              aria-label="Suwayomi mode"
+              style={{ display: "flex", width: "100%", marginBottom: 10 }}
+            >
+              {(
+                [
+                  ["bundled", "Built-in Portable"],
+                  ["external", "External Server"],
+                ] as ReadonlyArray<[SuwayomiMode, string]>
+              ).map(([modeId, label]) => {
+                const active = settings.suwayomiMode === modeId;
+                return (
+                  <button
+                    key={modeId}
+                    type="button"
+                    className={`btn ${active ? "btn-active" : "btn-ghost"}`}
+                    style={{ flex: 1, height: 32, borderRadius: 0 }}
+                    aria-pressed={active}
+                    disabled={suwayomiBusy}
+                    onClick={() => {
+                      setSuwayomiStatus(null);
+                      setSuwayomiError(null);
+                      onUpdateSettings({ suwayomiMode: modeId });
+                    }}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {settings.suwayomiMode === "bundled" ? (
+              <div className="storage-row" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <p className="desk-meta" style={{ margin: 0 }}>
+                  Runs Suwayomi-Server locally inside ./data/suwayomi/ (includes
+                  Java). Starts silently when needed and shuts down automatically
+                  when Olive Reader closes.
+                </p>
+                <div className="desk-meta" style={{ margin: 0, fontWeight: 600, color: "var(--ink-primary)" }}>
+                  Status:{" "}
+                  {runtimeStatus?.running
+                    ? `Installed & Running (127.0.0.1:${runtimeStatus.port})`
+                    : runtimeStatus?.installed
+                      ? "Installed (Stopped)"
+                      : "Not Installed"}
+                  {runtimeStatus?.version ? ` · ${runtimeStatus.version}` : ""}
+                  {runtimeStatus && runtimeStatus.diskSizeBytes > 0
+                    ? ` · ${formatFileSize(runtimeStatus.diskSizeBytes)}`
+                    : ""}
+                </div>
+
+                {suwayomiBusy && runtimeProgress && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <div className="desk-meta" style={{ margin: 0, fontSize: 11 }}>
+                      {runtimeProgress.message}
+                      {runtimeProgress.totalBytes > 0
+                        ? ` (${formatFileSize(runtimeProgress.downloadedBytes)} / ${formatFileSize(runtimeProgress.totalBytes)})`
+                        : ""}
+                    </div>
+                    <div className="progress-track" style={{ height: 6, borderRadius: 0 }}>
+                      <div
+                        className="progress-fill"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, runtimeProgress.percent))}%`,
+                          borderRadius: 0,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {!runtimeStatus?.installed ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ flex: 1, height: 32 }}
+                      disabled={suwayomiBusy}
+                      onClick={() => void handleInstallBundled()}
+                    >
+                      {suwayomiBusy
+                        ? "Installing..."
+                        : "Install Built-in Engine (~328 MB)"}
+                    </button>
+                  ) : (
+                    <>
+                      {runtimeStatus.running ? (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ flex: 1, height: 32 }}
+                          disabled={suwayomiBusy}
+                          onClick={() => void handleStopBundled()}
+                        >
+                          Stop Engine
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ flex: 1, height: 32 }}
+                          disabled={suwayomiBusy}
+                          onClick={() => void handleStartBundled()}
+                        >
+                          {suwayomiBusy ? "Starting..." : "Start Engine"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ height: 32 }}
+                        disabled={suwayomiBusy}
+                        onClick={() => void handleRemoveBundled()}
+                      >
+                        <Trash2 size={13} strokeWidth={1.75} aria-hidden="true" />
+                        Remove Engine
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {suwayomiStatus && (
+                  <div className="scan-banner" role="status" style={{ margin: 0 }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Check size={13} strokeWidth={2} aria-hidden="true" />
+                      {suwayomiStatus}
+                    </span>
+                  </div>
+                )}
+                {suwayomiError && (
+                  <div
+                    className="desk-meta"
+                    role="alert"
+                    style={{ color: "var(--ink-primary)", margin: 0, whiteSpace: "pre-wrap" }}
+                  >
+                    {suwayomiError}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="storage-row" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <p className="desk-meta" style={{ margin: 0 }}>
+                  Connect to your own external Suwayomi-Server to browse and download
+                  chapters into ./library/ as CBZ files. Byparr/FlareSolverr is
+                  configured inside Suwayomi itself. Settings stay in ./data/settings.json.
+                </p>
+                <input
+                  type="url"
+                  className="search-input"
+                  style={{ paddingLeft: 10, height: 32 }}
+                  placeholder="http://127.0.0.1:4567"
+                  aria-label="Suwayomi server URL"
+                  value={suwayomiUrlInput}
+                  onChange={(e) => {
+                    setSuwayomiUrlInput(e.target.value);
+                    setSuwayomiStatus(null);
+                    setSuwayomiError(null);
+                  }}
+                />
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                  <input
+                    type="text"
+                    className="search-input"
+                    style={{ paddingLeft: 10, height: 32 }}
+                    placeholder="Username (optional)"
+                    aria-label="Suwayomi username"
+                    value={suwayomiUserInput}
+                    onChange={(e) => setSuwayomiUserInput(e.target.value)}
+                  />
+                  <input
+                    type="password"
+                    className="search-input"
+                    style={{ paddingLeft: 10, height: 32 }}
+                    placeholder="Password (optional)"
+                    aria-label="Suwayomi password"
+                    value={suwayomiPassInput}
+                    onChange={(e) => setSuwayomiPassInput(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ flex: 1, height: 32 }}
+                    disabled={suwayomiBusy || !suwayomiUrlInput.trim()}
+                    onClick={() => void handleTestSuwayomi()}
+                  >
+                    {suwayomiBusy ? "Testing..." : "Save & Test Connection"}
+                  </button>
+                  {(settings.suwayomiUrl || suwayomiUrlInput) && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ height: 32 }}
+                      disabled={suwayomiBusy}
+                      onClick={handleClearSuwayomi}
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                {suwayomiStatus && (
+                  <div className="scan-banner" role="status" style={{ margin: 0 }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Check size={13} strokeWidth={2} aria-hidden="true" />
+                      {suwayomiStatus}
+                    </span>
+                  </div>
+                )}
+                {suwayomiError && (
+                  <div
+                    className="desk-meta"
+                    role="alert"
+                    style={{ color: "var(--ink-primary)", margin: 0 }}
+                  >
+                    {suwayomiError}
+                  </div>
+                )}
+              </div>
             )}
           </div>
 

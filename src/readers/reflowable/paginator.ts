@@ -7,6 +7,7 @@ export const SINGLE_COLUMN_GAP_PX = 48;
 export interface BookAnchor {
   chapterIndex: number;
   charOffset: number;
+  endCharOffset?: number;
   spreadIndex?: number;
   totalSpreads?: number;
 }
@@ -23,19 +24,29 @@ export interface SpreadMetrics {
   spreadStridePx: number;
 }
 
-const ANCHOR_PATTERN = /^ch:(\d+)(?::off:(\d+))?(?::sp:(\d+):(\d+))?$/;
+const ANCHOR_PATTERN =
+  /^ch:(\d+)(?::off:(\d+))?(?::end:(\d+))?(?::sp:(\d+):(\d+))?$/;
 
 /**
- * Format a stable position anchor (`ch:{idx}:off:{charOffset}` or
- * `ch:{idx}:off:{charOffset}:sp:{spreadIndex}:{totalSpreads}`).
+ * Format a stable position anchor (`ch:{idx}:off:{charOffset}`, optionally with
+ * `:end:{endCharOffset}` and/or `:sp:{spreadIndex}:{totalSpreads}`).
  */
 export function formatAnchor(
   chapterIndex: number,
   charOffset: number,
-  spreadHint?: { spreadIndex: number; totalSpreads: number }
+  spreadHint?: { spreadIndex: number; totalSpreads: number },
+  endCharOffset?: number
 ): string {
   const safeChapter = Math.max(0, Math.floor(chapterIndex));
   const safeOffset = Math.max(0, Math.floor(charOffset));
+  let anchor = `ch:${safeChapter}:off:${safeOffset}`;
+  if (
+    endCharOffset !== undefined &&
+    Number.isFinite(endCharOffset) &&
+    Math.floor(endCharOffset) > safeOffset
+  ) {
+    anchor += `:end:${Math.floor(endCharOffset)}`;
+  }
   if (
     spreadHint &&
     Number.isFinite(spreadHint.spreadIndex) &&
@@ -44,13 +55,14 @@ export function formatAnchor(
   ) {
     const safeTotal = Math.floor(spreadHint.totalSpreads);
     const safeSpread = Math.min(Math.max(0, Math.floor(spreadHint.spreadIndex)), safeTotal - 1);
-    return `ch:${safeChapter}:off:${safeOffset}:sp:${safeSpread}:${safeTotal}`;
+    anchor += `:sp:${safeSpread}:${safeTotal}`;
   }
-  return `ch:${safeChapter}:off:${safeOffset}`;
+  return anchor;
 }
 
 /**
- * Parse a persisted anchor string (`ch:{idx}:off:{charOffset}`, optionally with `:sp:{spreadIndex}:{totalSpreads}`).
+ * Parse a persisted anchor string (`ch:{idx}:off:{charOffset}`, optionally with
+ * `:end:{endCharOffset}` and/or `:sp:{spreadIndex}:{totalSpreads}`).
  */
 export function parseAnchor(anchor: string | null | undefined): BookAnchor | null {
   if (!anchor) return null;
@@ -65,9 +77,15 @@ export function parseAnchor(anchor: string | null | undefined): BookAnchor | nul
     chapterIndex: Math.max(0, chapterIndex),
     charOffset: Math.max(0, charOffset),
   };
-  if (match[3] !== undefined && match[4] !== undefined) {
-    const spreadIndex = Number.parseInt(match[3], 10);
-    const totalSpreads = Number.parseInt(match[4], 10);
+  if (match[3] !== undefined) {
+    const endCharOffset = Number.parseInt(match[3], 10);
+    if (Number.isFinite(endCharOffset) && endCharOffset > result.charOffset) {
+      result.endCharOffset = endCharOffset;
+    }
+  }
+  if (match[4] !== undefined && match[5] !== undefined) {
+    const spreadIndex = Number.parseInt(match[4], 10);
+    const totalSpreads = Number.parseInt(match[5], 10);
     if (
       Number.isFinite(spreadIndex) &&
       Number.isFinite(totalSpreads) &&
@@ -607,6 +625,180 @@ export function findNodeForCharOffset(
     return { node: lastTextNode, offset: (lastTextNode.textContent ?? "").length };
   }
   return null;
+}
+
+/**
+ * Return the `[start, end)` character slice of `textNode` that falls inside `range`,
+ * handling both boundary equality (`Range.comparePoint` returns `0` on boundaries)
+ * and element-container ranges accurately.
+ */
+export function getIntersectingTextSpan(
+  range: Range,
+  textNode: Text
+): { start: number; end: number } | null {
+  const len = (textNode.textContent ?? "").length;
+  if (len === 0 || !range.intersectsNode(textNode)) {
+    return null;
+  }
+  if (textNode === range.startContainer && textNode === range.endContainer) {
+    const start = Math.max(0, Math.min(len, range.startOffset));
+    const end = Math.max(0, Math.min(len, range.endOffset));
+    return end > start ? { start, end } : null;
+  }
+  if (textNode === range.startContainer) {
+    const start = Math.max(0, Math.min(len, range.startOffset));
+    return len > start ? { start, end: len } : null;
+  }
+  if (textNode === range.endContainer) {
+    const end = Math.max(0, Math.min(len, range.endOffset));
+    return end > 0 ? { start: 0, end } : null;
+  }
+  if (range.comparePoint(textNode, 0) > 0 || range.comparePoint(textNode, len) < 0) {
+    return null;
+  }
+  return { start: 0, end: len };
+}
+
+/**
+ * Measure normalized `[startOffset, endOffset]` character offsets inside `root`
+ * for an arbitrary DOM `Range`, matching block-boundary and collapsed-whitespace
+ * rules used by `findNodeForCharOffset`.
+ */
+export function measureRangeCharOffsets(
+  root: HTMLElement,
+  range: Range
+): { startOffset: number; endOffset: number } | null {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let normalizedCount = 0;
+  let prevWasSpace = true;
+  let prevBlock: Element | null = null;
+  let startOffset: number | null = null;
+  let endOffset: number | null = null;
+
+  let current = walker.nextNode() as Text | null;
+  while (current) {
+    const block = getNearestBlockAncestor(current, root);
+    if (prevBlock !== null && block !== prevBlock && !prevWasSpace) {
+      normalizedCount += 1;
+      prevWasSpace = true;
+    }
+    prevBlock = block;
+
+    const raw = current.textContent ?? "";
+    const span = getIntersectingTextSpan(range, current);
+    const intersects = span !== null;
+    const localStart = span?.start ?? 0;
+    const localEnd = span?.end ?? 0;
+
+    for (let i = 0; i < raw.length; i += 1) {
+      const isSpace = /\s/.test(raw[i]);
+      const inside = intersects && i >= localStart && i < localEnd;
+      if (isSpace) {
+        if (!prevWasSpace) {
+          normalizedCount += 1;
+          prevWasSpace = true;
+        }
+      } else {
+        if (inside && startOffset === null) {
+          startOffset = normalizedCount;
+        }
+        normalizedCount += 1;
+        prevWasSpace = false;
+        if (inside) {
+          endOffset = normalizedCount;
+        }
+      }
+    }
+
+    current = walker.nextNode() as Text | null;
+  }
+
+  if (startOffset !== null && endOffset !== null && endOffset > startOffset) {
+    return { startOffset, endOffset };
+  }
+  return null;
+}
+
+/**
+ * Create a DOM `Range` spanning normalized character offsets `[startOffset, endOffset]`
+ * inside `root`, matching `measureRangeCharOffsets` and `findNodeForCharOffset`.
+ */
+export function createCharRangeForSpan(
+  root: HTMLElement,
+  startOffset: number,
+  endOffset: number
+): Range | null {
+  const safeStart = Math.max(0, Math.floor(startOffset));
+  const safeEnd = Math.floor(endOffset);
+  if (!Number.isFinite(safeStart) || !Number.isFinite(safeEnd) || safeEnd <= safeStart) {
+    return null;
+  }
+
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let normalizedCount = 0;
+  let prevWasSpace = true;
+  let prevBlock: Element | null = null;
+  let startPos: { node: Text; offset: number } | null = null;
+  let endPos: { node: Text; offset: number } | null = null;
+  let lastNonEmptyText: Text | null = null;
+
+  let current = walker.nextNode() as Text | null;
+  while (current) {
+    const block = getNearestBlockAncestor(current, root);
+    if (prevBlock !== null && block !== prevBlock && !prevWasSpace) {
+      normalizedCount += 1;
+      prevWasSpace = true;
+    }
+    prevBlock = block;
+
+    const raw = current.textContent ?? "";
+    if (raw.length > 0) {
+      lastNonEmptyText = current;
+    }
+
+    for (let i = 0; i < raw.length; i += 1) {
+      const isSpace = /\s/.test(raw[i]);
+      if (isSpace) {
+        if (!prevWasSpace) {
+          normalizedCount += 1;
+          prevWasSpace = true;
+        }
+      } else {
+        if (startPos === null && normalizedCount >= safeStart) {
+          startPos = { node: current, offset: i };
+        }
+        normalizedCount += 1;
+        prevWasSpace = false;
+        if (startPos !== null && normalizedCount >= safeEnd) {
+          endPos = { node: current, offset: i + 1 };
+          break;
+        }
+      }
+    }
+
+    if (endPos !== null) {
+      break;
+    }
+    current = walker.nextNode() as Text | null;
+  }
+
+  if (startPos === null) {
+    return null;
+  }
+  if (endPos === null && lastNonEmptyText) {
+    endPos = {
+      node: lastNonEmptyText,
+      offset: (lastNonEmptyText.textContent ?? "").length,
+    };
+  }
+  if (endPos === null) {
+    return null;
+  }
+
+  const range = document.createRange();
+  range.setStart(startPos.node, startPos.offset);
+  range.setEnd(endPos.node, endPos.offset);
+  return range;
 }
 
 /**

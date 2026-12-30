@@ -1,7 +1,9 @@
 use crate::db::{ensure_series, sync_book_fts};
 use crate::portable::PortablePaths;
 use chrono::Utc;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
+#[cfg(test)]
 use image::ImageFormat;
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -11,6 +13,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::Mutex;
 use thiserror::Error;
 use zip::ZipArchive;
 
@@ -35,6 +38,8 @@ pub enum MetadataError {
     Db(#[from] rusqlite::Error),
     #[error("invalid cover image: {0}")]
     InvalidCover(String),
+    #[error("database lock poisoned while updating metadata")]
+    LockPoisoned,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -426,13 +431,18 @@ pub fn save_cover_thumbnail(
 
     let resized = if width > COVER_MAX_WIDTH {
         let target_h = ((height as u64 * COVER_MAX_WIDTH as u64) / width as u64).max(1) as u32;
-        img.resize(COVER_MAX_WIDTH, target_h, FilterType::Lanczos3)
+        img.resize(COVER_MAX_WIDTH, target_h, FilterType::Triangle)
     } else {
         img
     };
 
     let mut png_cursor = Cursor::new(Vec::new());
-    resized.write_to(&mut png_cursor, ImageFormat::Png)?;
+    let encoder = PngEncoder::new_with_quality(
+        &mut png_cursor,
+        CompressionType::Fast,
+        PngFilterType::Adaptive,
+    );
+    resized.write_with_encoder(encoder)?;
     let png_bytes = png_cursor.into_inner();
 
     // Remove any stale cached cover extensions so `olive://cover/{book_id}` always serves the PNG.
@@ -636,6 +646,200 @@ pub fn enrich_book_metadata_and_cover(
         )?;
 
         sync_book_fts(conn, book_id)?;
+    }
+
+    Ok(changed)
+}
+
+/// Lock-friendly variant of `enrich_book_metadata_and_cover` that performs archive reading,
+/// image decoding, resizing, and PNG encoding WITHOUT holding the SQLite mutex, so concurrent
+/// UI commands never stall during large scans.
+pub fn enrich_book_metadata_and_cover_with_mutex(
+    paths: &PortablePaths,
+    db: &Mutex<Connection>,
+    book_id: i64,
+    abs_path: &Path,
+    format: &str,
+    is_folder: bool,
+) -> Result<bool, MetadataError> {
+    let row: Option<(
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<f64>,
+        i64,
+        Option<String>,
+        Option<String>,
+    )> = {
+        let conn = db.lock().map_err(|_| MetadataError::LockPoisoned)?;
+        conn.query_row(
+            "SELECT title, author, series_id, volume_number, category_id, description, cover_cache_path
+             FROM books
+             WHERE id = ?1",
+            params![book_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?
+    };
+
+    let Some((
+        current_title,
+        current_author,
+        current_series_id,
+        current_volume_number,
+        category_id,
+        current_description,
+        current_cover_cache_path,
+    )) = row
+    else {
+        return Ok(false);
+    };
+
+    // Perform all disk/ZIP/image work outside the DB lock.
+    let extracted = extract_metadata_for_path(abs_path, format, is_folder)?;
+
+    let default_filename_title = if is_folder {
+        abs_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Untitled Chapter")
+    } else {
+        abs_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled")
+    };
+
+    let is_default_title = current_title.trim().is_empty()
+        || current_title == default_filename_title
+        || current_title == "Untitled"
+        || current_title == "Untitled Chapter";
+
+    let mut changed = false;
+
+    let next_title = match extracted.title.as_deref().map(str::trim) {
+        Some(t) if !t.is_empty() && is_default_title && t != current_title => {
+            changed = true;
+            t.to_string()
+        }
+        _ => current_title,
+    };
+
+    let next_author = match (
+        current_author.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        extracted.author.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (None, Some(a)) => {
+            changed = true;
+            Some(a.to_string())
+        }
+        _ => current_author,
+    };
+
+    let pending_series_name = match (
+        current_series_id,
+        extracted.series.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (None, Some(series_name)) => Some(series_name.to_string()),
+        _ => None,
+    };
+
+    let next_volume_number = match (current_volume_number, extracted.volume_number) {
+        (None, Some(vol)) if vol.is_finite() => {
+            changed = true;
+            Some(vol)
+        }
+        _ => current_volume_number,
+    };
+
+    let next_description = match (
+        current_description.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        extracted.description.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (None, Some(desc)) => {
+            changed = true;
+            Some(desc.to_string())
+        }
+        _ => current_description,
+    };
+
+    let has_valid_cached_cover = current_cover_cache_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|file_name| paths.covers_dir.join(file_name).is_file())
+        .unwrap_or(false);
+
+    let had_stale_cover_path = current_cover_cache_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+        && !has_valid_cached_cover;
+
+    let mut next_cover_cache_path = current_cover_cache_path;
+    if !has_valid_cached_cover {
+        if let Some(ref raw_cover) = extracted.cover_bytes {
+            if let Ok(cache_file) = save_cover_thumbnail(paths, book_id, raw_cover) {
+                next_cover_cache_path = Some(cache_file);
+                changed = true;
+            } else if had_stale_cover_path {
+                next_cover_cache_path = None;
+                changed = true;
+            }
+        } else if had_stale_cover_path {
+            next_cover_cache_path = None;
+            changed = true;
+        }
+    }
+
+    if changed || pending_series_name.is_some() {
+        let conn = db.lock().map_err(|_| MetadataError::LockPoisoned)?;
+        let next_series_id = match pending_series_name {
+            Some(series_name) => {
+                let sid = ensure_series(&conn, &series_name, category_id)?;
+                changed = true;
+                Some(sid)
+            }
+            None => current_series_id,
+        };
+
+        if changed {
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "UPDATE books
+                 SET title = ?1,
+                     author = ?2,
+                     series_id = ?3,
+                     volume_number = ?4,
+                     description = ?5,
+                     cover_cache_path = ?6,
+                     updated_at = ?7
+                 WHERE id = ?8",
+                params![
+                    next_title,
+                    next_author,
+                    next_series_id,
+                    next_volume_number,
+                    next_description,
+                    next_cover_cache_path,
+                    now,
+                    book_id
+                ],
+            )?;
+
+            sync_book_fts(&conn, book_id)?;
+        }
     }
 
     Ok(changed)

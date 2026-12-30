@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   BookOpen,
   Check,
+  Image,
   Layers,
   Pencil,
   Play,
@@ -13,27 +14,16 @@ import {
   formatFileSize,
   getBookCoverUrl,
 } from "../lib/ipc";
+import { pickSeriesThumbnailForLoad } from "../lib/seriesThumbnail";
 import type {
   BatchReadingProgressEntry,
   BookListItem,
+  SeriesSummary,
   ViewMode,
 } from "../types/olive";
 import type { ContextMenuTarget } from "./AppContextMenu";
 
-export interface SeriesSummary {
-  id: number;
-  name: string;
-  categoryId: number;
-  categoryName: string;
-  categorySlug: string;
-  categoryKind: string;
-  description: string | null;
-  coverBookId: number | null;
-  bookCount: number;
-  completedCount: number;
-  averageProgress: number;
-  lastReadAt: string | null;
-}
+export type { SeriesSummary };
 
 export interface SeriesViewProps {
   series: SeriesSummary;
@@ -44,6 +34,7 @@ export interface SeriesViewProps {
   onBack: () => void;
   onOpenBook: (book: BookListItem) => void;
   onEditBook?: (book: BookListItem) => void;
+  onEditSeries?: (series: SeriesSummary) => void;
   onProgressUpdated?: () => void;
   onOpenContextMenu?: (
     event: ReactMouseEvent,
@@ -113,6 +104,7 @@ export function SeriesView({
   onBack,
   onOpenBook,
   onEditBook,
+  onEditSeries,
   onProgressUpdated,
   onOpenContextMenu,
 }: SeriesViewProps) {
@@ -124,11 +116,6 @@ export function SeriesView({
   const [failedThumbIds, setFailedThumbIds] = useState<Record<number, boolean>>(
     {}
   );
-
-  useEffect(() => {
-    setHeroCoverFailed(false);
-    setFailedThumbIds({});
-  }, [series.id, coverVersion]);
 
   useEffect(() => {
     setFetchedBooks([]);
@@ -207,11 +194,23 @@ export function SeriesView({
     return Math.round(sum / sortedBooks.length);
   }, [sortedBooks, series.averageProgress]);
 
+  const customCoverIdsKey = (series.customCoverBookIds ?? []).join(",");
+  const pickedHeroBookId = useMemo(() => {
+    return pickSeriesThumbnailForLoad(series);
+    // Re-pick when opening a different series, changing its selected pool, or reloading data.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [series.id, series.coverBookId, customCoverIdsKey, dataVersion]);
+
   const heroBookId = useMemo(() => {
-    if (series.coverBookId !== null) return series.coverBookId;
+    if (pickedHeroBookId !== null) return pickedHeroBookId;
     const withCover = sortedBooks.find((b) => b.hasCover);
     return withCover ? withCover.id : null;
-  }, [series.coverBookId, sortedBooks]);
+  }, [pickedHeroBookId, sortedBooks]);
+
+  useEffect(() => {
+    setHeroCoverFailed(false);
+    setFailedThumbIds({});
+  }, [series.id, heroBookId, coverVersion]);
 
   const heroHasImage = heroBookId !== null && !heroCoverFailed;
 
@@ -300,12 +299,24 @@ export function SeriesView({
           Back to Library
         </button>
 
-        <span className="desk-meta">
-          {series.categoryName} / {sortedBooks.length || series.bookCount}{" "}
-          {(sortedBooks.length || series.bookCount) === 1
-            ? "volume"
-            : "volumes"}
-        </span>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <span className="desk-meta">
+            {series.categoryName} / {sortedBooks.length || series.bookCount}{" "}
+            {(sortedBooks.length || series.bookCount) === 1
+              ? "volume"
+              : "volumes"}
+          </span>
+          {onEditSeries && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => onEditSeries(series)}
+            >
+              <Pencil size={13} strokeWidth={1.75} aria-hidden="true" />
+              Edit Series
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="series-view-body">
@@ -321,44 +332,57 @@ export function SeriesView({
             borderRadius: 0,
           }}
         >
-          <div
-            className="book-cover"
-            data-kind={series.categoryKind}
-            style={{
-              width: 204,
-              height: 306,
-              aspectRatio: "auto",
-              padding: heroHasImage ? 0 : "14px 12px 12px 18px",
-              border: "1px solid var(--border-subtle)",
-              overflow: "hidden",
-              borderRadius: 0,
-            }}
-          >
-          {heroHasImage && heroBookId !== null ? (
-            <img
-              src={getBookCoverUrl(heroBookId, coverVersion)}
-              alt={`${series.name} series cover`}
-              onError={() => setHeroCoverFailed(true)}
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div
+              className="book-cover"
+              data-kind={series.categoryKind}
               style={{
-                width: "100%",
-                height: "100%",
-                objectFit: "cover",
-                display: "block",
+                width: 204,
+                height: 306,
+                aspectRatio: "auto",
+                padding: heroHasImage ? 0 : "14px 12px 12px 18px",
+                border: "1px solid var(--border-subtle)",
+                overflow: "hidden",
                 borderRadius: 0,
               }}
-            />
-          ) : (
-            <>
-              <span className="book-cover-format">SERIES</span>
-              <div>
-                <div className="book-cover-title">{series.name}</div>
-                <div className="book-cover-series" style={{ marginTop: 6 }}>
-                  {series.categoryName}
-                </div>
-              </div>
-            </>
-          )}
-        </div>
+            >
+              {heroHasImage && heroBookId !== null ? (
+                <img
+                  src={getBookCoverUrl(heroBookId, coverVersion)}
+                  alt={`${series.name} series cover`}
+                  onError={() => setHeroCoverFailed(true)}
+                  style={{
+                    width: "100%",
+                    height: "100%",
+                    objectFit: "cover",
+                    display: "block",
+                    borderRadius: 0,
+                  }}
+                />
+              ) : (
+                <>
+                  <span className="book-cover-format">SERIES</span>
+                  <div>
+                    <div className="book-cover-title">{series.name}</div>
+                    <div className="book-cover-series" style={{ marginTop: 6 }}>
+                      {series.categoryName}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+            {onEditSeries && (
+              <button
+                type="button"
+                className="btn"
+                style={{ width: 204, height: 28, fontSize: 11, justifyContent: "center" }}
+                onClick={() => onEditSeries(series)}
+              >
+                <Image size={12} strokeWidth={1.75} aria-hidden="true" />
+                Change Thumbnail
+              </button>
+            )}
+          </div>
 
         <div
           style={{

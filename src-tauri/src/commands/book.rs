@@ -97,6 +97,7 @@ struct BookDbLookup {
     source_id: Option<i64>,
     progress_anchor: Option<String>,
     progress_percent: f64,
+    reading_status: String,
 }
 
 fn lookup_book_record(state: &AppState, book_id: i64) -> Result<(BookDbLookup, PathBuf), String> {
@@ -107,7 +108,7 @@ fn lookup_book_record(state: &AppState, book_id: i64) -> Result<(BookDbLookup, P
 
     let row = guard
         .query_row(
-            "SELECT format, relative_path, source_id, progress_anchor, progress_percent
+            "SELECT format, relative_path, source_id, progress_anchor, progress_percent, reading_status
              FROM books
              WHERE id = ?1",
             params![book_id],
@@ -118,6 +119,7 @@ fn lookup_book_record(state: &AppState, book_id: i64) -> Result<(BookDbLookup, P
                     source_id: r.get(2)?,
                     progress_anchor: r.get(3)?,
                     progress_percent: r.get(4)?,
+                    reading_status: r.get(5)?,
                 })
             },
         )
@@ -363,6 +365,19 @@ fn parent_dir_of(href: &str) -> String {
     }
 }
 
+/// Books specifically marked `"completed"` always open on Page 1.
+fn resolve_reflowable_initial_position(
+    reading_status: &str,
+    progress_anchor: Option<String>,
+    progress_percent: f64,
+) -> (Option<String>, f64) {
+    if reading_status.eq_ignore_ascii_case("completed") {
+        (None, 0.0)
+    } else {
+        (progress_anchor, progress_percent)
+    }
+}
+
 /// Open a reflowable book (EPUB, TXT, or Markdown) by database `book_id` and
 /// return its metadata, chapter list, Table of Contents, and saved anchor.
 #[tauri::command]
@@ -371,12 +386,17 @@ pub fn open_reflowable_book(
     book_id: i64,
 ) -> Result<ReflowableBookManifest, String> {
     let (record, handle) = resolve_and_open_reflowable(&state, book_id)?;
+    let (initial_anchor, initial_percent) = resolve_reflowable_initial_position(
+        &record.reading_status,
+        record.progress_anchor,
+        record.progress_percent,
+    );
     build_manifest(
         book_id,
         &record.format,
         &handle,
-        record.progress_anchor,
-        record.progress_percent,
+        initial_anchor,
+        initial_percent,
     )
 }
 
@@ -504,5 +524,21 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].chapter_index, 1);
         assert!(hits[0].anchor.starts_with("ch:1:off:"));
+    }
+
+    #[test]
+    fn resolve_reflowable_initial_position_resets_completed_only() {
+        assert_eq!(
+            resolve_reflowable_initial_position("completed", Some("ch:5:off:120".into()), 100.0),
+            (None, 0.0)
+        );
+        assert_eq!(
+            resolve_reflowable_initial_position("reading", Some("ch:2:off:40".into()), 42.5),
+            (Some("ch:2:off:40".into()), 42.5)
+        );
+        assert_eq!(
+            resolve_reflowable_initial_position("unread", None, 0.0),
+            (None, 0.0)
+        );
     }
 }

@@ -751,6 +751,7 @@
 }
 
 .reflow-progress-hit.is-scrubbable:hover .reflow-progress-track,
+.reflow-progress-hit.is-scrubbable:focus-visible .reflow-progress-track,
 .reflow-progress-hit.is-dragging .reflow-progress-track {
   height: 12px;
 }
@@ -780,6 +781,7 @@
 }
 
 .reflow-progress-hit.is-scrubbable:hover .reflow-progress-thumb,
+.reflow-progress-hit.is-scrubbable:focus-visible .reflow-progress-thumb,
 .reflow-progress-hit.is-dragging .reflow-progress-thumb {
   opacity: 1;
 }
@@ -817,6 +819,160 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* =====================================================================
+   Passage Bookmark Pick Mode & Zero-Reflow Overlay Layer
+   ===================================================================== */
+
+.reflow-scroll-inner {
+  position: relative;
+  max-width: 68ch;
+  margin: 0 auto;
+}
+
+.reflow-scroll-inner .reflow-scroll-prose {
+  max-width: none;
+  margin: 0;
+}
+
+.reflow-bookmark-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+  overflow: hidden;
+  border-radius: 0;
+}
+
+.reflow-bookmark-rect {
+  position: absolute;
+  background-color: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  pointer-events: none;
+  border-radius: 0;
+  transition: background-color 220ms ease, border-color 220ms ease;
+}
+
+.reflow-bookmark-rect.is-flash {
+  background-color: color-mix(in srgb, var(--selection-bg) 72%, transparent);
+  border-bottom: 2px solid var(--accent);
+}
+
+.reflow-bookmark-notch {
+  position: absolute;
+  width: 3px;
+  background-color: var(--accent);
+  opacity: 0.78;
+  pointer-events: none;
+  border-radius: 0;
+}
+
+.reflow-pick-hover-rect {
+  position: absolute;
+  background-color: color-mix(in srgb, var(--selection-bg) 52%, transparent);
+  border-bottom: 1px solid var(--accent);
+  pointer-events: none;
+  border-radius: 0;
+}
+
+.reflow-reader.is-picking-bookmark .reflow-prose {
+  cursor: pointer;
+}
+
+.reflow-reader.is-picking-bookmark .reflow-prose a {
+  cursor: pointer;
+}
+
+.reflow-pick-bar {
+  position: fixed;
+  top: 10px;
+  left: calc(var(--reader-rail-offset, 48px) + (100vw - var(--reader-rail-offset, 48px)) / 2);
+  transform: translateX(-50%);
+  z-index: 25;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 12px;
+  max-width: calc(100vw - var(--reader-rail-offset, 48px) - 24px);
+  padding: 7px 10px 7px 12px;
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--accent);
+  box-shadow: var(--page-elevation);
+  border-radius: 0;
+}
+
+.reflow-pick-prompt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.reflow-pick-controls {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.reflow-pick-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.reflow-pick-seg-btn {
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-page);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  border-radius: 0;
+}
+
+.reflow-pick-seg-btn:hover {
+  background-color: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.reflow-pick-seg-btn.is-active {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.reflow-pick-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-page);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  border-radius: 0;
+}
+
+.reflow-pick-action-btn:hover {
+  background-color: var(--bg-hover);
+  border-color: var(--border-strong);
 }
 
 /* Responsive compactness for narrow windows */

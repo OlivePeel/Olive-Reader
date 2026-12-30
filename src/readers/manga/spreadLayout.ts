@@ -23,6 +23,14 @@ export interface MangaTocEntry {
   depth: number;
 }
 
+export interface MangaSeriesChapterItem {
+  bookId: number;
+  title: string;
+  volumeNumber: number | null;
+  readingStatus: string;
+  progressPercent: number;
+}
+
 export interface MangaManifest {
   bookId: number;
   title: string;
@@ -39,8 +47,12 @@ export interface MangaManifest {
   toc: MangaTocEntry[];
   initialPageIndex: number;
   progressAnchor: string | null;
+  readingStatus?: string;
+  prevVolumeBookId: number | null;
+  prevVolumeTitle: string | null;
   nextVolumeBookId: number | null;
   nextVolumeTitle: string | null;
+  seriesChapters?: MangaSeriesChapterItem[];
 }
 
 export interface MangaPagePayloadDto {
@@ -117,28 +129,15 @@ export function isWideLandscapePage(
 
 /**
  * Resolve smart initial Manga/Comic defaults:
- * - Explicit ComicInfo.xml reading direction takes top priority.
- * - Comics category defaults to LTR.
- * - Manga category defaults to RTL double-page spread with cover offset enabled.
+ * - Honors the user's configured default reading direction (Left to Right by default).
  */
 export function resolveMangaDefaults(
-  categoryKind: string,
-  directionFromMetadata: string | null | undefined,
+  _categoryKind: string,
+  _directionFromMetadata: string | null | undefined,
   settings: Pick<AppSettings, "mangaDirection" | "mangaLayout">
 ): ResolvedMangaDefaults {
-  const normalizedMeta = directionFromMetadata?.trim().toLowerCase();
-  const normalizedKind = categoryKind.trim().toLowerCase();
-
-  let direction: MangaDirection;
-  if (normalizedMeta === "rtl" || normalizedMeta === "ltr") {
-    direction = normalizedMeta;
-  } else if (normalizedKind === "comic") {
-    direction = "ltr";
-  } else if (normalizedKind === "manga") {
-    direction = "rtl";
-  } else {
-    direction = settings.mangaDirection === "ltr" ? "ltr" : "rtl";
-  }
+  const direction: MangaDirection =
+    settings.mangaDirection === "rtl" ? "rtl" : "ltr";
 
   const layout: MangaLayoutMode =
     settings.mangaLayout === "single" ||

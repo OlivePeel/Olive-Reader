@@ -24,6 +24,15 @@ import {
   type SelectionInspectionResult,
   type SeriesSummary,
   type ShelfSummary,
+  type SuwayomiBatchDownloadResult,
+  type SuwayomiDownloadChapterInput,
+  type SuwayomiDownloadQueueSnapshot,
+  type SuwayomiExtensionDto,
+  type SuwayomiMangaDetails,
+  type SuwayomiRuntimeStatus,
+  type SuwayomiSearchResult,
+  type SuwayomiServerInfo,
+  type SuwayomiSourceDto,
 } from "../types/olive";
 
 export function isTauriRuntime(): boolean {
@@ -473,6 +482,421 @@ export async function exportAnnotations(
   });
 }
 
+export async function suwayomiTestConnection(params?: {
+  serverUrl?: string;
+  username?: string;
+  password?: string;
+}): Promise<SuwayomiServerInfo> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiServerInfo>("suwayomi_test_connection", {
+    serverUrl: params?.serverUrl ?? null,
+    username: params?.username ?? null,
+    password: params?.password ?? null,
+  });
+}
+
+export async function suwayomiListSources(): Promise<SuwayomiSourceDto[]> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiSourceDto[]>("suwayomi_list_sources");
+}
+
+export async function suwayomiSearchManga(params: {
+  sourceId: string;
+  query: string;
+  page?: number;
+  mode?: "POPULAR" | "LATEST";
+}): Promise<SuwayomiSearchResult> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiSearchResult>("suwayomi_search_manga", {
+    sourceId: params.sourceId,
+    query: params.query,
+    page: params.page ?? 1,
+    mode: params.mode ?? "POPULAR",
+  });
+}
+
+export async function suwayomiGetMangaDetails(
+  mangaId: number
+): Promise<SuwayomiMangaDetails> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiMangaDetails>("suwayomi_get_manga_details", {
+    mangaId,
+  });
+}
+
+export async function suwayomiFetchThumbnail(url: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<string>("suwayomi_fetch_thumbnail", { url });
+}
+
+export async function suwayomiDownloadChapters(params: {
+  seriesTitle: string;
+  author?: string | null;
+  description?: string | null;
+  targetCategoryFolder?: string | null;
+  chapters: SuwayomiDownloadChapterInput[];
+}): Promise<SuwayomiBatchDownloadResult> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiBatchDownloadResult>("suwayomi_download_chapters", {
+    seriesTitle: params.seriesTitle,
+    author: params.author ?? null,
+    description: params.description ?? null,
+    targetCategoryFolder: params.targetCategoryFolder ?? null,
+    chapters: params.chapters,
+  });
+}
+
+export async function suwayomiEnqueueDownloads(params: {
+  mangaId: number;
+  seriesTitle: string;
+  author?: string | null;
+  description?: string | null;
+  targetCategoryFolder?: string | null;
+  chapters: SuwayomiDownloadChapterInput[];
+}): Promise<SuwayomiDownloadQueueSnapshot> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiDownloadQueueSnapshot>("suwayomi_enqueue_downloads", {
+    mangaId: params.mangaId,
+    seriesTitle: params.seriesTitle,
+    author: params.author ?? null,
+    description: params.description ?? null,
+    targetCategoryFolder: params.targetCategoryFolder ?? null,
+    chapters: params.chapters,
+  });
+}
+
+export async function suwayomiGetDownloadQueue(): Promise<SuwayomiDownloadQueueSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      items: [],
+      workerRunning: false,
+      isScanning: false,
+      queuedCount: 0,
+      activeCount: 0,
+      completedCount: 0,
+      failedCount: 0,
+      lastScan: null,
+      lastError: null,
+    };
+  }
+  return invoke<SuwayomiDownloadQueueSnapshot>("suwayomi_get_download_queue");
+}
+
+export async function suwayomiCancelQueuedDownload(
+  queueId: string
+): Promise<SuwayomiDownloadQueueSnapshot> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiDownloadQueueSnapshot>("suwayomi_cancel_queued_download", {
+    queueId,
+  });
+}
+
+export async function suwayomiCancelAllQueuedDownloads(): Promise<SuwayomiDownloadQueueSnapshot> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiDownloadQueueSnapshot>("suwayomi_cancel_all_queued_downloads");
+}
+
+export async function suwayomiClearFinishedDownloads(): Promise<SuwayomiDownloadQueueSnapshot> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiDownloadQueueSnapshot>("suwayomi_clear_finished_downloads");
+}
+
+export async function suwayomiRuntimeStatus(): Promise<SuwayomiRuntimeStatus> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiRuntimeStatus>("suwayomi_runtime_status");
+}
+
+export async function suwayomiInstallBundled(): Promise<SuwayomiRuntimeStatus> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Built-in Suwayomi requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiRuntimeStatus>("suwayomi_install_bundled");
+}
+
+export async function suwayomiStartBundled(): Promise<SuwayomiRuntimeStatus> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Built-in Suwayomi requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiRuntimeStatus>("suwayomi_start_bundled");
+}
+
+export async function suwayomiStopBundled(): Promise<SuwayomiRuntimeStatus> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Built-in Suwayomi requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiRuntimeStatus>("suwayomi_stop_bundled");
+}
+
+export async function suwayomiUninstallBundled(): Promise<SuwayomiRuntimeStatus> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Built-in Suwayomi requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiRuntimeStatus>("suwayomi_uninstall_bundled");
+}
+
+export async function suwayomiGetExtensionRepos(): Promise<string[]> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<string[]>("suwayomi_get_extension_repos");
+}
+
+export async function suwayomiSetExtensionRepos(repos: string[]): Promise<string[]> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<string[]>("suwayomi_set_extension_repos", { repos });
+}
+
+export async function suwayomiListExtensions(
+  refresh = false
+): Promise<SuwayomiExtensionDto[]> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiExtensionDto[]>("suwayomi_list_extensions", { refresh });
+}
+
+export async function suwayomiToggleExtension(
+  pkgName: string,
+  install: boolean
+): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<boolean>("suwayomi_toggle_extension", { pkgName, install });
+}
+
+export interface SeriesMetadataDetailsDto {
+  series: SeriesSummary;
+  commonAuthor: string | null;
+  hasMixedAuthors: boolean;
+  shelfIds: number[];
+  partialShelfIds: number[];
+}
+
+export interface UpdateSeriesMetadataInput {
+  seriesId: number;
+  name: string;
+  categorySlug?: string | null;
+  author?: string | null;
+  applyAuthor: boolean;
+  description?: string | null;
+  applyDescription: boolean;
+  readingStatus?: "keep" | "unread" | "reading" | "completed" | null;
+  addTags?: string[] | null;
+  addShelfIds?: number[] | null;
+  removeShelfIds?: number[] | null;
+  coverBookId?: number | null;
+  applyCoverBookId?: boolean;
+  coverBookIds?: number[] | null;
+  applyCoverBookIds?: boolean;
+}
+
+export async function setSeriesCoverBook(
+  seriesId: number,
+  bookId: number | null
+): Promise<SeriesSummary> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("This action requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SeriesSummary>("set_series_cover_book", {
+    seriesId,
+    bookId,
+  });
+}
+
+export async function setSeriesCoverBooks(
+  seriesId: number,
+  bookIds: number[]
+): Promise<SeriesSummary> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("This action requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SeriesSummary>("set_series_cover_books", {
+    seriesId,
+    bookIds,
+  });
+}
+
+export async function getSeriesMetadataDetails(
+  seriesId: number
+): Promise<SeriesMetadataDetailsDto> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("This action requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SeriesMetadataDetailsDto>("get_series_metadata_details", {
+    seriesId,
+  });
+}
+
+export async function updateSeriesMetadata(
+  input: UpdateSeriesMetadataInput
+): Promise<SeriesSummary> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("This action requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SeriesSummary>("update_series_metadata", {
+    seriesId: input.seriesId,
+    name: input.name,
+    categorySlug: input.categorySlug ?? null,
+    author: input.author ?? null,
+    applyAuthor: input.applyAuthor,
+    description: input.description ?? null,
+    applyDescription: input.applyDescription,
+    readingStatus: input.readingStatus ?? null,
+    addTags: input.addTags ?? null,
+    addShelfIds: input.addShelfIds ?? null,
+    removeShelfIds: input.removeShelfIds ?? null,
+    coverBookId: input.coverBookId ?? null,
+    applyCoverBookId: input.applyCoverBookId ?? false,
+    coverBookIds: input.coverBookIds ?? null,
+    applyCoverBookIds: input.applyCoverBookIds ?? false,
+  });
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return window.btoa(binary);
+}
+
+function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
+  const binary = window.atob(base64);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export async function copyMangaPageImage(
+  bookId: number,
+  entryPath: string
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Copying manga images requires the Olive Reader desktop app.")
+    );
+  }
+
+  try {
+    await invoke<void>("copy_manga_page_to_clipboard", { bookId, entryPath });
+    return;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err ?? "");
+    if (!message.includes("UNSUPPORTED_IMAGE_FORMAT")) {
+      throw err;
+    }
+  }
+
+  // Fallback for formats not decoded natively by the Rust `image` crate (e.g. AVIF):
+  // decode at full native resolution in WebView2, re-encode losslessly as PNG, and
+  // pass the PNG bytes to Rust to place both PNG and CF_DIBV5 on the Windows clipboard.
+  const payload = await invoke<{ mimeType: string; dataBase64: string }>(
+    "read_manga_page",
+    { bookId, entryPath }
+  );
+  const rawBlob = new Blob([base64ToBytes(payload.dataBase64)], {
+    type: payload.mimeType || "application/octet-stream",
+  });
+  const bitmap = await createImageBitmap(rawBlob);
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Unable to initialize 2D canvas for lossless PNG conversion.");
+    }
+    ctx.drawImage(bitmap, 0, 0);
+    const pngBlob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/png")
+    );
+    if (!pngBlob) {
+      throw new Error("Failed to encode lossless PNG image.");
+    }
+    const pngBuffer = await pngBlob.arrayBuffer();
+    const pngBase64 = arrayBufferToBase64(pngBuffer);
+    await invoke<void>("copy_png_bytes_to_clipboard", { pngBase64 });
+  } finally {
+    bitmap.close();
+  }
+}
+
 export function buildOliveUrl(route: string): string {
   const cleanRoute = route.replace(/^\/+/, "");
   const isWindows =
@@ -615,6 +1039,7 @@ export function isModalOverlayOpen(options?: {
     "[role='dialog'][aria-modal='true']:not(.reader-drawer)",
     ".app-context-menu.is-open",
     ".app-context-menu:popover-open",
+    ".manga-chapters-dropdown",
   ];
   if (options?.includeReaderDrawer) {
     selectors.push(".reader-drawer");

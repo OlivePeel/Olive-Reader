@@ -10,6 +10,7 @@ export type MangaDirection = "rtl" | "ltr";
 export type MangaLayoutMode = "spread" | "single" | "webtoon";
 export type SortMode = "recent-added" | "title" | "recent-read";
 export type ViewMode = "grid" | "list";
+export type SuwayomiMode = "bundled" | "external";
 
 export type ReaderDrawerId =
   | "toc"
@@ -50,6 +51,10 @@ export interface AppSettings {
   fontSize: number;
   lineHeight: number;
   zenRailAutoHide: boolean;
+  suwayomiMode: SuwayomiMode;
+  suwayomiUrl: string;
+  suwayomiUsername: string;
+  suwayomiPassword: string;
   shortcuts: Record<string, string>;
 }
 
@@ -209,6 +214,8 @@ export interface SeriesSummary {
   categoryKind: string;
   description: string | null;
   coverBookId: number | null;
+  customCoverBookId?: number | null;
+  customCoverBookIds?: number[];
   bookCount: number;
   completedCount: number;
   averageProgress: number;
@@ -313,6 +320,154 @@ export interface ExportAnnotationsResult {
   bookmarkCount: number;
 }
 
+export interface SuwayomiServerInfo {
+  name: string;
+  version: string;
+  revision: string;
+  buildType: string;
+}
+
+export interface SuwayomiSourceDto {
+  id: string;
+  name: string;
+  displayName: string;
+  lang: string;
+  iconUrl: string | null;
+  supportsLatest: boolean;
+}
+
+export interface SuwayomiMangaItem {
+  id: number;
+  title: string;
+  thumbnailUrl: string | null;
+  sourceId: string;
+  author: string | null;
+  artist: string | null;
+  status: string | null;
+  description: string | null;
+  inLibrary: boolean;
+}
+
+export interface SuwayomiSearchResult {
+  hasNextPage: boolean;
+  mangas: SuwayomiMangaItem[];
+}
+
+export interface SuwayomiChapterItem {
+  id: number;
+  name: string;
+  chapterNumber: number;
+  uploadDate: string | null;
+  scanlator: string | null;
+  pageCount: number;
+  isRead: boolean;
+}
+
+export interface SuwayomiMangaDetails {
+  manga: SuwayomiMangaItem;
+  chapters: SuwayomiChapterItem[];
+}
+
+export interface SuwayomiDownloadChapterInput {
+  chapterId: number;
+  name: string;
+  chapterNumber: number;
+}
+
+export interface SuwayomiDownloadProgressEvent {
+  chapterId: number;
+  chapterName: string;
+  chapterIndex: number;
+  totalChapters: number;
+  pageIndex: number;
+  pageCount: number;
+  status: "fetching_pages" | "downloading" | "packing" | "done" | "error";
+  message?: string | null;
+}
+
+export interface SuwayomiChapterDownloadOutcome {
+  chapterId: number;
+  chapterName: string;
+  ok: boolean;
+  relativePath: string | null;
+  error: string | null;
+}
+
+export interface SuwayomiBatchDownloadResult {
+  downloadedCount: number;
+  failedCount: number;
+  outcomes: SuwayomiChapterDownloadOutcome[];
+  scan: ScanSummary;
+}
+
+export type SuwayomiQueuedDownloadStatus =
+  | "queued"
+  | "fetching_pages"
+  | "downloading"
+  | "packing"
+  | "done"
+  | "error"
+  | "cancelled";
+
+export interface SuwayomiQueuedDownloadItem {
+  queueId: string;
+  mangaId: number;
+  seriesTitle: string;
+  author: string | null;
+  description: string | null;
+  targetCategoryFolder: string;
+  chapterId: number;
+  chapterName: string;
+  chapterNumber: number;
+  status: SuwayomiQueuedDownloadStatus;
+  pageIndex: number;
+  pageCount: number;
+  relativePath: string | null;
+  error: string | null;
+}
+
+export interface SuwayomiDownloadQueueSnapshot {
+  items: SuwayomiQueuedDownloadItem[];
+  workerRunning: boolean;
+  isScanning: boolean;
+  queuedCount: number;
+  activeCount: number;
+  completedCount: number;
+  failedCount: number;
+  lastScan: ScanSummary | null;
+  lastError: string | null;
+}
+
+export interface SuwayomiRuntimeStatus {
+  mode: SuwayomiMode;
+  installed: boolean;
+  running: boolean;
+  port: number | null;
+  url: string | null;
+  version: string | null;
+  installDir: string;
+  diskSizeBytes: number;
+}
+
+export interface SuwayomiRuntimeProgressEvent {
+  stage: "fetching_release" | "downloading" | "extracting" | "starting" | "ready" | "error";
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message: string;
+}
+
+export interface SuwayomiExtensionDto {
+  pkgName: string;
+  name: string;
+  lang: string;
+  versionName: string;
+  isInstalled: boolean;
+  isObsolete: boolean;
+  hasUpdate: boolean;
+  iconUrl: string | null;
+}
+
 export const THEME_OPTIONS: ReadonlyArray<{
   id: ThemeId;
   name: string;
@@ -369,12 +524,16 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: "parchment-olive",
   libraryCardSize: "medium",
   bookLayout: "spread",
-  mangaDirection: "rtl",
+  mangaDirection: "ltr",
   mangaLayout: "spread",
   fontFamily: "Literata",
   fontSize: 18,
   lineHeight: 1.65,
   zenRailAutoHide: false,
+  suwayomiMode: "bundled",
+  suwayomiUrl: "",
+  suwayomiUsername: "",
+  suwayomiPassword: "",
   shortcuts: {
     openSearch: "Ctrl+F",
     openSettings: "Ctrl+,",

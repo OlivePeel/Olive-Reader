@@ -1410,6 +1410,7 @@ export function ImportDropOverlay({
           errorMessage={errorMessage}
           onCancel={() => {
             setAssignmentOpen(false);
+            setAssignmentInspection(null);
             setErrorMessage(null);
           }}
           onConfirmLink={async (items, shelfVal, shelfNameInput) => {

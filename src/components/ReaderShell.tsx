@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Bookmark,
+  Check,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -16,10 +17,13 @@ import {
   Plus,
   RefreshCw,
   Search,
+  SkipBack,
   SkipForward,
   SlidersHorizontal,
   Trash2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import { loadCustomFonts, formatCssFontFamily, type CustomFontEntry } from "../lib/customFonts";
 import {
@@ -40,6 +44,7 @@ import {
 } from "../lib/ipc";
 import {
   MangaReader,
+  type MangaControlRequest,
   type MangaJumpRequest,
   type MangaPageMeta,
   type MangaProgressUpdate,
@@ -48,10 +53,12 @@ import {
   ReflowableReader,
   searchReflowableBook,
   type BookSearchHit,
+  type ReflowableBookmarkPick,
   type ReflowableChapterSummary,
   type ReflowableProgressEvent,
   type ReflowableTocItem,
 } from "../readers/reflowable/ReflowableReader";
+import { parseAnchor } from "../readers/reflowable/paginator";
 import {
   THEME_OPTIONS,
   type AppSettings,
@@ -213,6 +220,10 @@ export function ReaderShell({
     seq: number;
   } | null>(null);
   const mangaDirectionSeqRef = useRef(0);
+  const [mangaControlRequest, setMangaControlRequest] =
+    useState<MangaControlRequest | null>(null);
+  const mangaControlSeqRef = useRef(0);
+  const [mangaOpenAtEndBookId, setMangaOpenAtEndBookId] = useState<number | null>(null);
   const [mangaPageInput, setMangaPageInput] = useState<string>("");
 
   // In-book search state
@@ -233,6 +244,15 @@ export function ReaderShell({
   // Annotations state (bookmarks, exports)
   const [bookmarks, setBookmarks] = useState<BookmarkDto[]>([]);
   const [bookmarkLabelInput, setBookmarkLabelInput] = useState("");
+  const [isPickingBookmark, setIsPickingBookmark] = useState(false);
+  const [pendingBookmarkLabel, setPendingBookmarkLabel] = useState("");
+  const [flashBookmarkRequest, setFlashBookmarkRequest] = useState<{
+    anchor: string;
+    seq: number;
+  } | null>(null);
+  const flashBookmarkSeqRef = useRef(0);
+  const [bookmarkToast, setBookmarkToast] = useState<string | null>(null);
+  const bookmarkToastTimerRef = useRef<number | null>(null);
   const [exportResult, setExportResult] = useState<ExportAnnotationsResult | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
@@ -250,6 +270,7 @@ export function ReaderShell({
   const progressTimerRef = useRef<number | null>(null);
   const visitedAnchorsRef = useRef<Set<string>>(new Set());
   const activeBookIdRef = useRef<number | null>(book?.id ?? null);
+  const isBookCompletedRef = useRef<boolean>(book?.readingStatus === "completed");
   const bookProgressSnapshotRef = useRef<number>(book?.progressPercent ?? 0);
   bookProgressSnapshotRef.current = book?.progressPercent ?? 0;
 
@@ -295,6 +316,9 @@ export function ReaderShell({
     const bookId = book?.id ?? null;
     activeBookIdRef.current = bookId;
     visitedAnchorsRef.current = new Set();
+    setMangaOpenAtEndBookId((prev) =>
+      bookId !== null && prev === bookId ? prev : null
+    );
 
     setReflowToc([]);
     setReflowChapters([]);
@@ -305,6 +329,7 @@ export function ReaderShell({
     setMangaMeta(null);
     setMangaJumpRequest(null);
     setMangaDirectionRequest(null);
+    setMangaControlRequest(null);
     setMangaPageInput("");
     setInBookQuery("");
     setReflowSearchHits([]);
@@ -314,6 +339,14 @@ export function ReaderShell({
     setCurrentProgressPct(bookProgressSnapshotRef.current);
     setBookmarks([]);
     setBookmarkLabelInput("");
+    setIsPickingBookmark(false);
+    setPendingBookmarkLabel("");
+    setFlashBookmarkRequest(null);
+    setBookmarkToast(null);
+    if (bookmarkToastTimerRef.current !== null) {
+      window.clearTimeout(bookmarkToastTimerRef.current);
+      bookmarkToastTimerRef.current = null;
+    }
     setExportResult(null);
     setExportError(null);
 
@@ -341,6 +374,14 @@ export function ReaderShell({
     // Depend ONLY on book?.id so background progress updates never reset ToC/chapters.
   }, [book?.id, flushProgressAndSession]);
 
+  // Keep completed status ref and displayed progress synced so explicit resets from Metadata Editor take effect.
+  useEffect(() => {
+    isBookCompletedRef.current = book?.readingStatus === "completed";
+    if (book) {
+      setCurrentProgressPct(book.progressPercent);
+    }
+  }, [book?.id, book?.readingStatus, book?.progressPercent]);
+
   // Flush pending progress immediately when the window/app closes.
   useEffect(() => {
     const handleUnload = () => {
@@ -361,6 +402,14 @@ export function ReaderShell({
       progressPercent: number,
       progressAnchor: string
     ) => {
+      if (readingStatus === "completed") {
+        isBookCompletedRef.current = true;
+      } else if (isBookCompletedRef.current) {
+        visitedAnchorsRef.current.add(progressAnchor);
+        setCurrentAnchor(progressAnchor);
+        return;
+      }
+
       visitedAnchorsRef.current.add(progressAnchor);
       setCurrentAnchor(progressAnchor);
       setCurrentProgressPct(progressPercent);
@@ -449,11 +498,33 @@ export function ReaderShell({
     setMangaMeta(meta);
   }, []);
 
+  const handlePrevVolume = useCallback(
+    (
+      prevBookId: number,
+      _prevTitle?: string | null,
+      options?: { preferEnd?: boolean }
+    ) => {
+      setMangaOpenAtEndBookId(options?.preferEnd ? prevBookId : null);
+      onSwitchBookById(prevBookId);
+    },
+    [onSwitchBookById]
+  );
+
   const handleNextVolume = useCallback(
     (nextBookId: number) => {
+      setMangaOpenAtEndBookId(null);
       onSwitchBookById(nextBookId);
     },
     [onSwitchBookById]
+  );
+
+  const handleSelectVolume = useCallback(
+    (targetBookId: number) => {
+      if (targetBookId === book?.id) return;
+      setMangaOpenAtEndBookId(null);
+      onSwitchBookById(targetBookId);
+    },
+    [book?.id, onSwitchBookById]
   );
 
   // Debounced real in-book search for Reflowable books
@@ -521,6 +592,9 @@ export function ReaderShell({
 
   // Reset Zen rail hover reveal once any drawer closes so the rail doesn't stick open.
   useEffect(() => {
+    if (activeDrawer && isPickingBookmark) {
+      setIsPickingBookmark(false);
+    }
     if (settings.zenRailAutoHide && !activeDrawer) {
       setRailRevealed(false);
       if (
@@ -530,7 +604,17 @@ export function ReaderShell({
         document.activeElement.blur();
       }
     }
-  }, [activeDrawer, settings.zenRailAutoHide]);
+  }, [activeDrawer, isPickingBookmark, settings.zenRailAutoHide]);
+
+  // Clear bookmark toast timer on unmount.
+  useEffect(() => {
+    return () => {
+      if (bookmarkToastTimerRef.current !== null) {
+        window.clearTimeout(bookmarkToastTimerRef.current);
+        bookmarkToastTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Reader keyboard & mouse shortcuts respecting user-configured `settings.shortcuts`
   useEffect(() => {
@@ -564,7 +648,9 @@ export function ReaderShell({
 
       if (matchesShortcut(event, backBinding)) {
         if (event.key === "Escape" || hasModifier || !isTyping) {
-          if (activeDrawer) {
+          if (isPickingBookmark) {
+            setIsPickingBookmark(false);
+          } else if (activeDrawer) {
             onSetActiveDrawer(null);
           } else if (!isTyping) {
             flushProgressAndSession(book?.id ?? null);
@@ -610,7 +696,9 @@ export function ReaderShell({
       if (matchesMouseShortcut(event, backBinding)) {
         event.preventDefault();
         event.stopImmediatePropagation();
-        if (activeDrawer) {
+        if (isPickingBookmark) {
+          setIsPickingBookmark(false);
+        } else if (activeDrawer) {
           onSetActiveDrawer(null);
         } else {
           flushProgressAndSession(book?.id ?? null);
@@ -663,6 +751,7 @@ export function ReaderShell({
     book?.id,
     engine,
     flushProgressAndSession,
+    isPickingBookmark,
     onBackToMenu,
     onSetActiveDrawer,
     onUpdateSettings,
@@ -678,6 +767,11 @@ export function ReaderShell({
         setReflowTargetAnchor(null);
         window.setTimeout(() => {
           setReflowTargetAnchor(anchor);
+          flashBookmarkSeqRef.current += 1;
+          setFlashBookmarkRequest({
+            anchor,
+            seq: flashBookmarkSeqRef.current,
+          });
         }, 0);
         onSetActiveDrawer(null);
       } else if (engine === "manga") {
@@ -696,9 +790,26 @@ export function ReaderShell({
     [engine, onSetActiveDrawer]
   );
 
+  const showBookmarkSavedToast = useCallback((message: string) => {
+    setBookmarkToast(message);
+    if (bookmarkToastTimerRef.current !== null) {
+      window.clearTimeout(bookmarkToastTimerRef.current);
+    }
+    bookmarkToastTimerRef.current = window.setTimeout(() => {
+      bookmarkToastTimerRef.current = null;
+      setBookmarkToast(null);
+    }, 2200);
+  }, []);
+
   // Annotation mutations
   const handleAddBookmark = async () => {
     if (!book || engine === "pdf" || engine === "unsupported") return;
+    if (engine === "reflowable") {
+      setPendingBookmarkLabel(bookmarkLabelInput.trim());
+      setIsPickingBookmark(true);
+      onSetActiveDrawer(null);
+      return;
+    }
     const effectiveAnchor =
       currentAnchor || (engine === "manga" ? "page:0" : "ch:0:off:0");
     const label =
@@ -718,6 +829,46 @@ export function ReaderShell({
       console.error("Failed to create bookmark:", err);
     }
   };
+
+  const handleReflowBookmarkPicked = useCallback(
+    async (pick: ReflowableBookmarkPick) => {
+      if (!book) return;
+      const label =
+        pendingBookmarkLabel ||
+        pick.locationLabel ||
+        currentLocationLabel ||
+        `Location (${Math.round(currentProgressPct)}%)`;
+      const excerpt =
+        pick.excerpt ?? (pick.locationLabel || currentLocationLabel || null);
+      try {
+        const created = await createBookmark(
+          book.id,
+          label,
+          pick.anchor,
+          excerpt
+        );
+        setBookmarks((prev) => [created, ...prev]);
+        setBookmarkLabelInput("");
+        setPendingBookmarkLabel("");
+        setIsPickingBookmark(false);
+        flashBookmarkSeqRef.current += 1;
+        setFlashBookmarkRequest({
+          anchor: created.anchor,
+          seq: flashBookmarkSeqRef.current,
+        });
+        showBookmarkSavedToast("Bookmark saved");
+      } catch (err) {
+        console.error("Failed to create bookmark:", err);
+      }
+    },
+    [
+      book,
+      currentLocationLabel,
+      currentProgressPct,
+      pendingBookmarkLabel,
+      showBookmarkSavedToast,
+    ]
+  );
 
   const handleDeleteBookmark = async (bookmarkId: number) => {
     try {
@@ -1078,20 +1229,47 @@ export function ReaderShell({
                         </p>
                       )}
 
-                      {mangaMeta?.nextVolumeBookId && (
-                        <div style={{ marginTop: 14 }}>
-                          <button
-                            type="button"
-                            className="btn btn-primary"
-                            style={{ width: "100%" }}
-                            onClick={() => {
-                              onSetActiveDrawer(null);
-                              handleNextVolume(mangaMeta.nextVolumeBookId!);
-                            }}
-                          >
-                            <SkipForward size={14} strokeWidth={1.75} aria-hidden="true" />
-                            Next: {mangaMeta.nextVolumeTitle || "Next Volume"}
-                          </button>
+                      {(mangaMeta?.prevVolumeBookId || mangaMeta?.nextVolumeBookId) && (
+                        <div
+                          style={{
+                            marginTop: 14,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                          }}
+                        >
+                          {mangaMeta.prevVolumeBookId && (
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ width: "100%" }}
+                              onClick={() => {
+                                onSetActiveDrawer(null);
+                                handlePrevVolume(
+                                  mangaMeta.prevVolumeBookId!,
+                                  mangaMeta.prevVolumeTitle,
+                                  { preferEnd: false }
+                                );
+                              }}
+                            >
+                              <SkipBack size={14} strokeWidth={1.75} aria-hidden="true" />
+                              Previous: {mangaMeta.prevVolumeTitle || "Previous Volume"}
+                            </button>
+                          )}
+                          {mangaMeta.nextVolumeBookId && (
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              style={{ width: "100%" }}
+                              onClick={() => {
+                                onSetActiveDrawer(null);
+                                handleNextVolume(mangaMeta.nextVolumeBookId!);
+                              }}
+                            >
+                              <SkipForward size={14} strokeWidth={1.75} aria-hidden="true" />
+                              Next: {mangaMeta.nextVolumeTitle || "Next Volume"}
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1304,7 +1482,7 @@ export function ReaderShell({
                           <span>Bookmarks</span>
                           <span>{bookmarks.length}</span>
                         </div>
-                        <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+                        <div style={{ display: "flex", gap: 6, marginBottom: engine === "reflowable" ? 6 : 10 }}>
                           <input
                             type="text"
                             className="search-input"
@@ -1326,12 +1504,22 @@ export function ReaderShell({
                             type="button"
                             className="btn btn-primary"
                             onClick={() => void handleAddBookmark()}
-                            title="Bookmark current location"
+                            title={
+                              engine === "reflowable"
+                                ? "Pick the last read sentence or selection on the page"
+                                : "Bookmark current location"
+                            }
                           >
                             <Plus size={14} strokeWidth={1.75} aria-hidden="true" />
                             Add
                           </button>
                         </div>
+
+                        {engine === "reflowable" && (
+                          <p className="desk-meta" style={{ margin: "0 0 10px" }}>
+                            Click Add, then pick the last sentence or selection you read on the open page.
+                          </p>
+                        )}
 
                         {bookmarks.length === 0 ? (
                           <p className="desk-meta" style={{ margin: 0 }}>
@@ -1341,6 +1529,10 @@ export function ReaderShell({
                           bookmarks.map((bm) => {
                             const pageMatch = /^page:(\d+)$/i.exec(bm.anchor);
                             const chMatch = /^ch:(\d+)/i.exec(bm.anchor);
+                            const parsedReflow = parseAnchor(bm.anchor);
+                            const isPassageBookmark = Boolean(
+                              parsedReflow?.endCharOffset !== undefined && bm.excerpt
+                            );
                             const readableLocation = bm.excerpt
                               ? bm.excerpt
                               : pageMatch
@@ -1368,9 +1560,13 @@ export function ReaderShell({
                                     <Trash2 size={12} strokeWidth={1.75} aria-hidden="true" />
                                   </button>
                                 </div>
-                                {readableLocation && (
+                                {isPassageBookmark ? (
+                                  <blockquote className="ann-excerpt">
+                                    {bm.excerpt}
+                                  </blockquote>
+                                ) : readableLocation ? (
                                   <div className="desk-meta">{readableLocation}</div>
-                                )}
+                                ) : null}
                               </div>
                             );
                           })
@@ -1579,8 +1775,8 @@ export function ReaderShell({
                     <div className="segmented" style={{ width: "100%" }}>
                       {(
                         [
-                          ["rtl", "RTL (Manga)"],
-                          ["ltr", "LTR (Comics)"],
+                          ["ltr", "Left to Right"],
+                          ["rtl", "Right to Left"],
                         ] as ReadonlyArray<[MangaDirection, string]>
                       ).map(([dir, label]) => {
                         const activeDir =
@@ -1615,7 +1811,7 @@ export function ReaderShell({
 
                   <div className="control-group">
                     <div className="control-label">
-                      <span>Manga Layout Default</span>
+                      <span>{engine === "manga" ? "Page Layout" : "Manga Layout Default"}</span>
                     </div>
                     <div className="segmented" style={{ width: "100%" }}>
                       {(
@@ -1641,6 +1837,134 @@ export function ReaderShell({
                       ))}
                     </div>
                   </div>
+
+                  {engine === "manga" && (
+                    <>
+                      <div className="control-group">
+                        <div className="control-label">
+                          <span>Page Fit</span>
+                        </div>
+                        <div className="segmented" style={{ width: "100%" }}>
+                          {(
+                            [
+                              ["fit-height", "Fit Height"],
+                              ["fit-width", "Fit Width"],
+                              ["fit-screen", "Fit Screen"],
+                            ] as const
+                          ).map(([fit, label]) => {
+                            const activeFit = mangaMeta?.fitMode ?? "fit-height";
+                            return (
+                              <button
+                                key={fit}
+                                type="button"
+                                className={`btn ${
+                                  activeFit === fit ? "btn-active" : "btn-ghost"
+                                }`}
+                                style={{ flex: 1 }}
+                                onClick={() => {
+                                  mangaControlSeqRef.current += 1;
+                                  setMangaControlRequest({
+                                    kind: "fitMode",
+                                    value: fit,
+                                    seq: mangaControlSeqRef.current,
+                                  });
+                                }}
+                              >
+                                {label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="control-group">
+                        <div className="control-label">
+                          <span>Zoom</span>
+                          <span>
+                            {mangaMeta?.fitMode === "custom"
+                              ? `${mangaMeta.zoomPercent}%`
+                              : "100%"}
+                          </span>
+                        </div>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ flex: 1 }}
+                            disabled={
+                              mangaMeta?.fitMode === "custom" &&
+                              mangaMeta.zoomPercent <= 50
+                            }
+                            onClick={() => {
+                              mangaControlSeqRef.current += 1;
+                              setMangaControlRequest({
+                                kind: "zoomDelta",
+                                delta: -15,
+                                seq: mangaControlSeqRef.current,
+                              });
+                            }}
+                          >
+                            <ZoomOut size={14} strokeWidth={1.75} aria-hidden="true" />
+                            Out
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ flex: 1 }}
+                            onClick={() => {
+                              mangaControlSeqRef.current += 1;
+                              setMangaControlRequest({
+                                kind: "zoomReset",
+                                seq: mangaControlSeqRef.current,
+                              });
+                            }}
+                          >
+                            Reset
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ flex: 1 }}
+                            disabled={
+                              mangaMeta?.fitMode === "custom" &&
+                              mangaMeta.zoomPercent >= 250
+                            }
+                            onClick={() => {
+                              mangaControlSeqRef.current += 1;
+                              setMangaControlRequest({
+                                kind: "zoomDelta",
+                                delta: 15,
+                                seq: mangaControlSeqRef.current,
+                              });
+                            }}
+                          >
+                            <ZoomIn size={14} strokeWidth={1.75} aria-hidden="true" />
+                            In
+                          </button>
+                        </div>
+                      </div>
+
+                      {(mangaMeta?.layout ?? settings.mangaLayout) === "spread" && (
+                        <div className="control-group">
+                          <button
+                            type="button"
+                            className={`btn ${mangaMeta?.coverOffset ? "btn-active" : ""}`}
+                            style={{ width: "100%" }}
+                            onClick={() => {
+                              mangaControlSeqRef.current += 1;
+                              setMangaControlRequest({
+                                kind: "coverOffset",
+                                value: !(mangaMeta?.coverOffset ?? true),
+                                seq: mangaControlSeqRef.current,
+                              });
+                            }}
+                          >
+                            Cover Offset: {mangaMeta?.coverOffset ? "On" : "Off"}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
 
@@ -1731,6 +2055,7 @@ export function ReaderShell({
                             className="btn btn-primary"
                             style={{ width: "100%" }}
                             onClick={() => {
+                              setMangaOpenAtEndBookId(null);
                               onSetActiveDrawer(null);
                               onSwitchBook(nextSeriesBook);
                             }}
@@ -1776,8 +2101,12 @@ export function ReaderShell({
             settings={settings}
             jumpRequest={mangaJumpRequest}
             directionRequest={mangaDirectionRequest}
+            controlRequest={mangaControlRequest}
+            openAtEnd={book.id === mangaOpenAtEndBookId}
             onProgressChange={handleMangaProgress}
+            onPrevVolume={handlePrevVolume}
             onNextVolume={handleNextVolume}
+            onSelectVolume={handleSelectVolume}
             onPageMetaChange={handleMangaMetaChange}
             onUpdateSettings={onUpdateSettings}
           />
@@ -1790,6 +2119,11 @@ export function ReaderShell({
             targetAnchor={reflowTargetAnchor}
             targetHref={reflowTargetHref}
             highlightQuery={reflowHighlightQuery}
+            bookmarks={bookmarks}
+            isPickingBookmark={isPickingBookmark}
+            flashBookmarkRequest={flashBookmarkRequest}
+            onBookmarkPicked={handleReflowBookmarkPicked}
+            onCancelBookmarkPick={() => setIsPickingBookmark(false)}
             onProgressChange={handleReflowProgress}
             onTocLoaded={handleReflowTocLoaded}
           />
@@ -1984,6 +2318,13 @@ export function ReaderShell({
             </div>
           </div>
         </main>
+      )}
+
+      {bookmarkToast && !isPickingBookmark && (
+        <div className="reader-toast" role="status" aria-live="polite">
+          <Check size={14} strokeWidth={2} aria-hidden="true" />
+          <span>{bookmarkToast}</span>
+        </div>
       )}
     </div>
   );

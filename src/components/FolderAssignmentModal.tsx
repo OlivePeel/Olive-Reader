@@ -147,6 +147,11 @@ export function FolderAssignmentModal({
     return map;
   }, [inspection.folders]);
 
+  const folderByPath = useMemo(
+    () => new Map(inspection.folders.map((f) => [f.path, f])),
+    [inspection.folders]
+  );
+
   const categoryMatchesName = (name: string): CategorySummary | undefined => {
     const lower = name.trim().toLowerCase();
     return categories.find(
@@ -507,10 +512,6 @@ export function FolderAssignmentModal({
   };
 
   const displayError = localError ?? errorMessage;
-  const folderByPath = useMemo(
-    () => new Map(inspection.folders.map((f) => [f.path, f])),
-    [inspection.folders]
-  );
 
   const isEffectivelyChecked = (folderPath: string): boolean => {
     let cur: DetectedFolderNode | undefined = folderByPath.get(folderPath);
