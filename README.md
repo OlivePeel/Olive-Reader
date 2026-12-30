@@ -32,11 +32,13 @@
 ## Highlights
 
 - **Made to Feel Like a Real Book:** Open-book two-page spread, single-page, or continuous scroll modes with four warm paper-and-ink themes (*Parchment & Olive*, *Aged Sepia*, *Candlelight Dusk*, and *Midnight Ink*).
-- **Manga & Comic Friendly:** Right-to-left or left-to-right reading, automatic wide-spread detection, and vertical webtoon scroll.
+- **Manga & Comic Friendly:** Left-to-right (default) or right-to-left reading, automatic wide-spread detection, vertical webtoon scroll, auto-hiding top bar with a 3-column chapter switcher, seamless previous/next chapter navigation, and lossless right-click image copy.
+- **Suwayomi Integration:** Optional built-in portable Suwayomi-Server (kept inside `./data/suwayomi/`) or external server support with a background Downloads queue, automatic library rescan on completion, and automatic page-cache cleanup.
 - **Simple Organization:** Default library folders (*Books*, *Light Novels*, *Manga*, *Comics*, *Documents*), custom folders with editable names and icons, and custom shelves with drag-and-drop and bulk management.
+- **Series Management & Rotating Covers:** Bulk-edit all volumes in a series (name, library folder, author, reading status, tags, shelves) and pick one or multiple chapter/novel thumbnails that swap on each load.
 - **Use Folders You Already Have:** Copy files into your library or link existing folders on your PC without moving or copying anything.
 - **Quick Progress Catch-Up:** Mark finished volumes in a series or set how far into a book you are when adding new books, plus completion rate, series progress, folder breakdown, and format stats.
-- **Bookmarks & Search:** Inline footnote popups, in-book search, and exportable bookmarks.
+- **Precision Bookmarks & Search:** Bookmark a sentence, custom text selection, or whole page, plus inline footnote popups, in-book search, and exportable bookmarks.
 - **Easy Backups:** Everything—your books, progress, shelves, bookmarks, fonts, and settings—stays neatly inside one portable folder you can copy to a USB drive or another PC.
 
 ---
