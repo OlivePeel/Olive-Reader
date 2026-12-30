@@ -395,7 +395,7 @@ fn build_http_client(timeout_secs: u64) -> Result<Client, String> {
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("OliveReader/1.2.0")
+        .user_agent("OliveReader/1.3.0")
         .build()
         .map_err(|e| format!("failed to initialize HTTP client: {e}"))
 }

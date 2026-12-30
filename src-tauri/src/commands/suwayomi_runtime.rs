@@ -473,7 +473,7 @@ pub async fn ensure_bundled_started_inner(
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(3))
-        .user_agent("OliveReader/1.2.0")
+        .user_agent("OliveReader/1.3.0")
         .build()
         .map_err(|e| format!("failed to build readiness HTTP client: {e}"))?;
 
@@ -736,7 +736,7 @@ pub async fn suwayomi_install_bundled(
     let api_client = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
-        .user_agent("OliveReader/1.2.0")
+        .user_agent("OliveReader/1.3.0")
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))?;
 
@@ -789,7 +789,7 @@ pub async fn suwayomi_install_bundled(
 
     let dl_client = Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .user_agent("OliveReader/1.2.0")
+        .user_agent("OliveReader/1.3.0")
         .build()
         .map_err(|e| format!("failed to build download HTTP client: {e}"))?;
 
