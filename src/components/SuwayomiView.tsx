@@ -187,6 +187,14 @@ function formatQueueItemStatus(item: SuwayomiQueuedDownloadItem): string {
   }
 }
 
+function isLocalSuwayomiSource(src: SuwayomiSourceDto): boolean {
+  return (
+    src.id === "0" ||
+    src.lang.toLowerCase() === "localsourcelang" ||
+    src.name.toLowerCase() === "local source"
+  );
+}
+
 export function SuwayomiView({
   settings,
   categories,
@@ -254,6 +262,23 @@ export function SuwayomiView({
 
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchSeqRef = useRef(0);
+  const hasAutoLoadedRef = useRef(false);
+
+  const hasOnlineSources = useMemo(
+    () => sources.some((s) => !isLocalSuwayomiSource(s)),
+    [sources]
+  );
+
+  const latestSupported = useMemo(() => {
+    if (selectedSourceId === "all") {
+      const pool = hasOnlineSources
+        ? sources.filter((s) => !isLocalSuwayomiSource(s))
+        : sources;
+      return pool.some((s) => s.supportsLatest);
+    }
+    return sources.find((s) => s.id === selectedSourceId)?.supportsLatest ?? true;
+  }, [hasOnlineSources, selectedSourceId, sources]);
 
   const queue = queueSnapshot ?? localQueue;
   const activeOrQueuedCount =
@@ -511,16 +536,13 @@ export function SuwayomiView({
       nextPage: number,
       append: boolean,
       overrideSourceId?: string,
-      overrideMode?: "POPULAR" | "LATEST"
+      overrideMode?: "POPULAR" | "LATEST",
+      overrideQuery?: string
     ) => {
       const srcId = overrideSourceId ?? selectedSourceId;
       const modeToUse = overrideMode ?? browseMode;
-      const trimmed = query.trim();
-
-      if (srcId === "all" && !trimmed) {
-        setErrorMessage("Type a title to search across all sources, or pick a single source to browse.");
-        return;
-      }
+      const trimmed = (overrideQuery ?? query).trim();
+      const seq = ++searchSeqRef.current;
 
       setSearching(true);
       setErrorMessage(null);
@@ -531,6 +553,7 @@ export function SuwayomiView({
           page: nextPage,
           mode: modeToUse,
         });
+        if (seq !== searchSeqRef.current) return;
         setPage(nextPage);
         setHasNextPage(res.hasNextPage);
         setResults((prev) => {
@@ -547,13 +570,30 @@ export function SuwayomiView({
           return merged;
         });
       } catch (err) {
+        if (seq !== searchSeqRef.current) return;
         setErrorMessage(err instanceof Error ? err.message : String(err));
       } finally {
-        setSearching(false);
+        if (seq === searchSeqRef.current) {
+          setSearching(false);
+        }
       }
     },
     [browseMode, query, selectedSourceId]
   );
+
+  // Auto-populate Browse & Search when sources finish loading.
+  useEffect(() => {
+    if (
+      activeTab === "browse" &&
+      serverInfo &&
+      !showConfig &&
+      sources.length > 0 &&
+      !hasAutoLoadedRef.current
+    ) {
+      hasAutoLoadedRef.current = true;
+      void runSearch(1, false, selectedSourceId, browseMode, "");
+    }
+  }, [activeTab, serverInfo, showConfig, sources, selectedSourceId, browseMode, runSearch]);
 
   const handleSearchSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -625,6 +665,10 @@ export function SuwayomiView({
       );
       const updatedSources = await suwayomiListSources();
       setSources(updatedSources);
+      setSelectedSourceId((prev) =>
+        prev !== "all" && !updatedSources.some((s) => s.id === prev) ? "all" : prev
+      );
+      hasAutoLoadedRef.current = false;
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1892,11 +1936,23 @@ export function SuwayomiView({
                 value={selectedSourceId}
                 onChange={(e) => {
                   const nextId = e.target.value;
+                  let nextMode = browseMode;
+                  if (nextMode === "LATEST") {
+                    const nextSupportsLatest =
+                      nextId === "all"
+                        ? (hasOnlineSources
+                            ? sources.filter((s) => !isLocalSuwayomiSource(s))
+                            : sources
+                          ).some((s) => s.supportsLatest)
+                        : (sources.find((s) => s.id === nextId)?.supportsLatest ?? true);
+                    if (!nextSupportsLatest) {
+                      nextMode = "POPULAR";
+                      setBrowseMode("POPULAR");
+                    }
+                  }
                   setSelectedSourceId(nextId);
                   setErrorMessage(null);
-                  if (nextId !== "all" && !query.trim()) {
-                    void runSearch(1, false, nextId);
-                  }
+                  void runSearch(1, false, nextId, nextMode, query);
                 }}
               >
                 <option value="all">All Sources</option>
@@ -1907,32 +1963,62 @@ export function SuwayomiView({
                 ))}
               </select>
 
-              {selectedSourceId !== "all" && !query.trim() && (
-                <div className="segmented" role="group" aria-label="Browse mode">
-                  <button
-                    type="button"
-                    className={`btn ${browseMode === "POPULAR" ? "btn-active" : "btn-ghost"}`}
-                    style={{ height: 34, padding: "0 12px", fontSize: 12, borderRadius: 0 }}
-                    onClick={() => {
-                      setBrowseMode("POPULAR");
-                      void runSearch(1, false, selectedSourceId, "POPULAR");
-                    }}
+              {(() => {
+                const isBrowseFeedActive = !query.trim();
+                return (
+                  <div
+                    className="segmented"
+                    role="group"
+                    aria-label="Browse mode"
                   >
-                    Popular
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn ${browseMode === "LATEST" ? "btn-active" : "btn-ghost"}`}
-                    style={{ height: 34, padding: "0 12px", fontSize: 12, borderRadius: 0 }}
-                    onClick={() => {
-                      setBrowseMode("LATEST");
-                      void runSearch(1, false, selectedSourceId, "LATEST");
-                    }}
-                  >
-                    Latest
-                  </button>
-                </div>
-              )}
+                    <button
+                      type="button"
+                      className={`btn ${
+                        isBrowseFeedActive && browseMode === "POPULAR"
+                          ? "btn-active"
+                          : "btn-ghost"
+                      }`}
+                      style={{ height: 34, padding: "0 12px", fontSize: 12, borderRadius: 0 }}
+                      title="Browse Popular"
+                      onClick={() => {
+                        setBrowseMode("POPULAR");
+                        setQuery("");
+                        void runSearch(1, false, selectedSourceId, "POPULAR", "");
+                      }}
+                    >
+                      Popular
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn ${
+                        isBrowseFeedActive && browseMode === "LATEST"
+                          ? "btn-active"
+                          : "btn-ghost"
+                      }`}
+                      style={{
+                        height: 34,
+                        padding: "0 12px",
+                        fontSize: 12,
+                        borderRadius: 0,
+                        ...(!latestSupported ? { opacity: 0.5 } : undefined),
+                      }}
+                      disabled={!latestSupported}
+                      title={
+                        !latestSupported
+                          ? "Selected source does not support Latest"
+                          : "Browse Latest"
+                      }
+                      onClick={() => {
+                        setBrowseMode("LATEST");
+                        setQuery("");
+                        void runSearch(1, false, selectedSourceId, "LATEST", "");
+                      }}
+                    >
+                      Latest
+                    </button>
+                  </div>
+                );
+              })()}
 
               <div className="search-field" style={{ flex: "1 1 240px" }}>
                 <Search
@@ -1987,10 +2073,21 @@ export function SuwayomiView({
                   </button>
                 </div>
               </div>
+            ) : searching && results.length === 0 ? (
+              <p className="desk-meta">
+                Loading manga from{" "}
+                {selectedSourceId === "all"
+                  ? "all sources"
+                  : (sourceNameById.get(selectedSourceId) ?? "source")}
+                ...
+              </p>
             ) : results.length === 0 && !searching ? (
               <p className="desk-meta">
-                Search for a title above, or select a specific source to browse
-                its Popular or Latest catalog.
+                {query.trim()
+                  ? `No manga matched "${query.trim()}".`
+                  : !hasOnlineSources
+                    ? "No manga found in Local source. Open the Extensions tab to install manga sources."
+                    : "No manga found for this feed. Try searching by title above or switching Popular / Latest."}
               </p>
             ) : (
               <>

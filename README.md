@@ -3,10 +3,10 @@
   <h1>Olive Reader</h1>
   <p>A calm, all-in-one desktop reader for books, light novels, manga, comics, and documents on Windows.</p>
   <p>
-    <a href="https://github.com/OlivePeel/Olive-Reader/releases/download/v1.3.0/Olive-Reader-Setup.exe"><strong>Download Olive Reader for Windows (v1.3.0)</strong></a>
+    <a href="https://github.com/OlivePeel/Olive-Reader/releases/download/v1.3.1/Olive-Reader-Setup.exe"><strong>Download Olive Reader for Windows (v1.3.1)</strong></a>
   </p>
   <p>
-    <a href="https://github.com/OlivePeel/Olive-Reader/releases/tag/v1.3.0">View v1.3.0 Release Notes</a>
+    <a href="https://github.com/OlivePeel/Olive-Reader/releases/tag/v1.3.1">View v1.3.1 Release Notes</a>
   </p>
 </div>
 
@@ -14,7 +14,7 @@
 
 ## Install on Windows (10 / 11)
 
-1. Click **[Olive-Reader-Setup.exe](https://github.com/OlivePeel/Olive-Reader/releases/download/v1.3.0/Olive-Reader-Setup.exe)** to download the installer.
+1. Click **[Olive-Reader-Setup.exe](https://github.com/OlivePeel/Olive-Reader/releases/download/v1.3.1/Olive-Reader-Setup.exe)** to download the installer.
 2. Run **Olive-Reader-Setup.exe** and **choose the folder** where you want Olive Reader installed. Everything stays neatly inside that folder.
    - If Windows shows *"Windows protected your PC"* (common for new independent apps), click **More info**, then **Run anyway**.
    - To update later, run a newer **Olive-Reader-Setup.exe** over your existing installation. It removes old application files and runtime caches while keeping your `library/` folder, reading progress, shelves, bookmarks, and settings.

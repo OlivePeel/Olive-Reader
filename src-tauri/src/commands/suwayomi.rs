@@ -395,7 +395,7 @@ fn build_http_client(timeout_secs: u64) -> Result<Client, String> {
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("OliveReader/1.3.0")
+        .user_agent("OliveReader/1.3.1")
         .build()
         .map_err(|e| format!("failed to initialize HTTP client: {e}"))
 }
@@ -953,6 +953,78 @@ async fn search_single_source(
     })
 }
 
+fn is_local_source(source: &SuwayomiSourceDto) -> bool {
+    source.id == "0"
+        || source.lang.eq_ignore_ascii_case("localsourcelang")
+        || source.name.eq_ignore_ascii_case("local source")
+}
+
+fn select_all_sources_targets(
+    sources: Vec<SuwayomiSourceDto>,
+    query: &str,
+    mode: &str,
+) -> (Vec<SuwayomiSourceDto>, String) {
+    let online: Vec<SuwayomiSourceDto> = sources
+        .iter()
+        .filter(|s| !is_local_source(s))
+        .cloned()
+        .collect();
+    let mut targets = if online.is_empty() { sources } else { online };
+
+    let trimmed = query.trim();
+    let effective_mode = if !trimmed.is_empty() {
+        "SEARCH"
+    } else if mode.eq_ignore_ascii_case("LATEST") {
+        let latest_targets: Vec<SuwayomiSourceDto> = targets
+            .iter()
+            .filter(|s| s.supports_latest)
+            .cloned()
+            .collect();
+        if !latest_targets.is_empty() {
+            targets = latest_targets;
+            "LATEST"
+        } else {
+            "POPULAR"
+        }
+    } else {
+        "POPULAR"
+    };
+
+    // Prioritize English and multi-language sources when fanning out.
+    targets.sort_by_key(|s| {
+        let lang = s.lang.to_ascii_lowercase();
+        let priority = if lang == "en" {
+            0
+        } else if lang == "all" || lang == "multi" {
+            1
+        } else {
+            2
+        };
+        (priority, s.display_name.to_ascii_lowercase())
+    });
+    targets.truncate(MAX_ALL_SOURCES_QUERY);
+
+    (targets, effective_mode.to_string())
+}
+
+fn interleave_manga_batches(batches: Vec<Vec<SuwayomiMangaItem>>) -> Vec<SuwayomiMangaItem> {
+    let max_len = batches.iter().map(Vec::len).max().unwrap_or(0);
+    let mut seen: HashSet<(String, i64)> = HashSet::new();
+    let mut out: Vec<SuwayomiMangaItem> = Vec::new();
+
+    for idx in 0..max_len {
+        for batch in &batches {
+            if let Some(item) = batch.get(idx) {
+                if seen.insert((item.source_id.clone(), item.id)) {
+                    out.push(item.clone());
+                }
+            }
+        }
+    }
+
+    out
+}
+
 fn emit_download_progress(app: &AppHandle, event: SuwayomiDownloadProgressEvent) {
     let _ = app.emit("suwayomi-download-progress", event);
 }
@@ -1045,65 +1117,66 @@ pub async fn suwayomi_search_manga(
             .await;
     }
 
-    if query.trim().is_empty() {
-        return Err("Enter a search query when searching across all sources.".to_string());
-    }
-
     let list_client = build_http_client(20)?;
-    let mut sources = fetch_sources_inner(&list_client, &config).await?;
+    let sources = fetch_sources_inner(&list_client, &config).await?;
     if sources.is_empty() {
         return Err("No Suwayomi sources are installed on the server.".to_string());
     }
 
-    // Prioritize English and multi-language sources when fanning out.
-    sources.sort_by_key(|s| {
-        let lang = s.lang.to_ascii_lowercase();
-        let priority = if lang == "en" {
-            0
-        } else if lang == "all" || lang == "multi" {
-            1
-        } else {
-            2
-        };
-        (priority, s.display_name.to_ascii_lowercase())
-    });
-    sources.truncate(MAX_ALL_SOURCES_QUERY);
+    let (target_sources, effective_mode) = select_all_sources_targets(sources, &query, &mode_str);
+    let per_source_client = build_http_client(25)?;
+    let mut handles = Vec::with_capacity(target_sources.len());
 
-    let per_source_client = build_http_client(12)?;
-    let mut seen: HashSet<(String, i64)> = HashSet::new();
-    let mut aggregated: Vec<SuwayomiMangaItem> = Vec::new();
+    for source in target_sources {
+        let client = per_source_client.clone();
+        let cfg = config.clone();
+        let q = query.clone();
+        let m = effective_mode.clone();
+        handles.push(tauri::async_runtime::spawn(async move {
+            let res = search_single_source(&client, &cfg, &source.id, &q, page_num, &m).await;
+            (source, res)
+        }));
+    }
+
+    let mut batches: Vec<Vec<SuwayomiMangaItem>> = Vec::new();
+    let mut succeeded_sources = 0usize;
+    let mut any_has_next_page = false;
     let mut last_error: Option<String> = None;
 
-    for source in sources {
-        match search_single_source(&per_source_client, &config, &source.id, &query, 1, "SEARCH")
-            .await
-        {
-            Ok(result) => {
-                for manga in result.mangas {
-                    if seen.insert((manga.source_id.clone(), manga.id)) {
-                        aggregated.push(manga);
-                    }
-                }
+    for handle in handles {
+        match handle.await {
+            Ok((source, Ok(result))) => {
+                succeeded_sources += 1;
+                any_has_next_page |= result.has_next_page;
+                batches.push(result.mangas);
             }
-            Err(err) => {
+            Ok((source, Err(err))) => {
                 logging::warn(&format!(
-                    "Suwayomi search failed on source '{}' ({}): {err}",
-                    source.display_name, source.id
+                    "Suwayomi {} failed on source '{}' ({}): {err}",
+                    effective_mode, source.display_name, source.id
                 ));
-                last_error = Some(err);
+                last_error = Some(format!("{}: {err}", source.display_name));
+            }
+            Err(join_err) => {
+                logging::warn(&format!(
+                    "Suwayomi all-sources task join error: {join_err}"
+                ));
+                if last_error.is_none() {
+                    last_error = Some(format!("Source request task failed: {join_err}"));
+                }
             }
         }
     }
 
-    if aggregated.is_empty() {
-        if let Some(err) = last_error {
-            // Only surface an error if every source failed? Return empty list cleanly unless callers want feedback.
-            logging::warn(&format!("Suwayomi all-sources search returned no items: {err}"));
-        }
+    let aggregated = interleave_manga_batches(batches);
+    if aggregated.is_empty() && succeeded_sources == 0 {
+        return Err(
+            last_error.unwrap_or_else(|| "All sources failed to respond.".to_string())
+        );
     }
 
     Ok(SuwayomiSearchResult {
-        has_next_page: false,
+        has_next_page: any_has_next_page,
         mangas: aggregated,
     })
 }
@@ -2433,5 +2506,124 @@ mod tests {
         let after_clear = q.snapshot();
         assert_eq!(after_clear.items.len(), 1);
         assert_eq!(after_clear.items[0].chapter_id, 20);
+    }
+
+    fn make_source(id: &str, name: &str, lang: &str, supports_latest: bool) -> SuwayomiSourceDto {
+        SuwayomiSourceDto {
+            id: id.to_string(),
+            name: name.to_string(),
+            display_name: name.to_string(),
+            lang: lang.to_string(),
+            icon_url: None,
+            supports_latest,
+        }
+    }
+
+    fn make_manga(source_id: &str, id: i64, title: &str) -> SuwayomiMangaItem {
+        SuwayomiMangaItem {
+            id,
+            title: title.to_string(),
+            thumbnail_url: None,
+            source_id: source_id.to_string(),
+            author: None,
+            artist: None,
+            status: None,
+            description: None,
+            in_library: false,
+        }
+    }
+
+    #[test]
+    fn is_local_source_detects_builtin_local_source() {
+        assert!(is_local_source(&make_source("0", "Anything", "en", false)));
+        assert!(is_local_source(&make_source(
+            "999",
+            "Custom",
+            "localsourcelang",
+            false
+        )));
+        assert!(is_local_source(&make_source(
+            "999",
+            "Local Source",
+            "en",
+            false
+        )));
+        assert!(!is_local_source(&make_source(
+            "12345",
+            "Weeb Central",
+            "en",
+            true
+        )));
+    }
+
+    #[test]
+    fn select_all_sources_targets_skips_local_prioritizes_english_and_handles_latest() {
+        let local = make_source("0", "Local source", "localsourcelang", true);
+        let jp = make_source("1", "JP Source", "ja", true);
+        let multi = make_source("2", "Multi Source", "all", false);
+        let en_no_latest = make_source("3", "Alpha EN", "en", false);
+        let en_latest = make_source("4", "Zeta EN", "en", true);
+
+        let sources = vec![local.clone(), jp.clone(), multi.clone(), en_no_latest.clone(), en_latest.clone()];
+
+        let (popular_targets, popular_mode) =
+            select_all_sources_targets(sources.clone(), "", "POPULAR");
+        assert_eq!(popular_mode, "POPULAR");
+        assert_eq!(
+            popular_targets.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["3", "4", "2", "1"]
+        );
+
+        let (latest_targets, latest_mode) =
+            select_all_sources_targets(sources.clone(), "", "LATEST");
+        assert_eq!(latest_mode, "LATEST");
+        assert_eq!(
+            latest_targets.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["4", "1"]
+        );
+
+        let (search_targets, search_mode) =
+            select_all_sources_targets(sources, "dungeon", "LATEST");
+        assert_eq!(search_mode, "SEARCH");
+        assert_eq!(search_targets.len(), 4);
+
+        let (no_latest_targets, no_latest_mode) =
+            select_all_sources_targets(vec![multi.clone(), en_no_latest.clone()], "", "LATEST");
+        assert_eq!(no_latest_mode, "POPULAR");
+        assert_eq!(
+            no_latest_targets.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["3", "2"]
+        );
+
+        let (local_only_targets, local_only_mode) =
+            select_all_sources_targets(vec![local], "", "POPULAR");
+        assert_eq!(local_only_mode, "POPULAR");
+        assert_eq!(local_only_targets.len(), 1);
+        assert_eq!(local_only_targets[0].id, "0");
+    }
+
+    #[test]
+    fn interleave_manga_batches_round_robins_and_deduplicates() {
+        let batches = vec![
+            vec![
+                make_manga("1", 10, "A1"),
+                make_manga("1", 11, "A2"),
+                make_manga("1", 12, "A3"),
+            ],
+            vec![
+                make_manga("2", 20, "B1"),
+                make_manga("1", 10, "A1-dup"),
+                make_manga("2", 21, "B2"),
+            ],
+        ];
+        let interleaved = interleave_manga_batches(batches);
+        let keys: Vec<(&str, i64)> = interleaved
+            .iter()
+            .map(|m| (m.source_id.as_str(), m.id))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![("1", 10), ("2", 20), ("1", 11), ("1", 12), ("2", 21)]
+        );
     }
 }
