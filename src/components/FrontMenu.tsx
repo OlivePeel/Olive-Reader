@@ -70,6 +70,7 @@ interface FrontMenuProps {
   viewMode: ViewMode;
   libraryCardSize: LibraryCardSize;
   isScanning: boolean;
+  isInitialLoading?: boolean;
   lastScan: ScanSummary | null;
   coverVersion: number;
   seriesDataVersion?: number;
@@ -131,6 +132,7 @@ export function FrontMenu({
   viewMode,
   libraryCardSize,
   isScanning,
+  isInitialLoading = false,
   lastScan,
   coverVersion,
   seriesDataVersion,
@@ -306,6 +308,7 @@ export function FrontMenu({
         : categories.find((c) => c.slug === activeCategory)?.name ?? "Library";
 
   const showOnboardingEmpty =
+    !isInitialLoading &&
     !selectedSeries &&
     books.length === 0 &&
     !searchQuery.trim() &&
@@ -905,10 +908,12 @@ export function FrontMenu({
                     flexWrap: "wrap",
                   }}
                 >
-                  <span className="desk-meta">
-                    {books.length} {books.length === 1 ? "volume" : "volumes"}{" "}
-                    indexed
-                  </span>
+                  {!isInitialLoading && (
+                    <span className="desk-meta">
+                      {books.length} {books.length === 1 ? "volume" : "volumes"}{" "}
+                      indexed
+                    </span>
+                  )}
                   {activeShelf && (
                     <>
                       <button
@@ -1096,7 +1101,7 @@ export function FrontMenu({
                 </section>
               )}
 
-              {showOnboardingEmpty ? (
+              {isInitialLoading && books.length === 0 ? null : showOnboardingEmpty ? (
                 <section className="empty-desk" aria-label="Getting started">
                   <h2 className="empty-desk-title">
                     Your study desk is ready

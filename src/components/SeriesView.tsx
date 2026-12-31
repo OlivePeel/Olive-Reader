@@ -136,6 +136,37 @@ function formatChapterRangeLabel(chapters: SuwayomiChapterItem[]): string {
   return `${formatOne(chapters[0])} - ${formatOne(chapters[chapters.length - 1])}`;
 }
 
+const SERIES_BOOKS_SNAPSHOT_KEY = "olivereader-series-books-v1";
+
+function readCachedSeriesBooks(seriesId: number): BookListItem[] | null {
+  try {
+    const raw = sessionStorage.getItem(SERIES_BOOKS_SNAPSHOT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { seriesId?: unknown; books?: unknown };
+    if (
+      parsed &&
+      parsed.seriesId === seriesId &&
+      Array.isArray(parsed.books)
+    ) {
+      return parsed.books as BookListItem[];
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return null;
+}
+
+function writeCachedSeriesBooks(seriesId: number, books: BookListItem[]): void {
+  try {
+    sessionStorage.setItem(
+      SERIES_BOOKS_SNAPSHOT_KEY,
+      JSON.stringify({ seriesId, books })
+    );
+  } catch {
+    // Ignore quota / storage errors.
+  }
+}
+
 export function SeriesView({
   series,
   books: providedBooks,
@@ -149,8 +180,12 @@ export function SeriesView({
   onProgressUpdated,
   onOpenContextMenu,
 }: SeriesViewProps) {
-  const [fetchedBooks, setFetchedBooks] = useState<BookListItem[]>([]);
-  const [loading, setLoading] = useState<boolean>(providedBooks === undefined);
+  const [fetchedBooks, setFetchedBooks] = useState<BookListItem[]>(() =>
+    providedBooks === undefined ? readCachedSeriesBooks(series.id) ?? [] : []
+  );
+  const [loading, setLoading] = useState<boolean>(() =>
+    providedBooks === undefined ? readCachedSeriesBooks(series.id) === null : false
+  );
   const [error, setError] = useState<string | null>(null);
   const [updatingProgress, setUpdatingProgress] = useState<boolean>(false);
   const [heroCoverFailed, setHeroCoverFailed] = useState<boolean>(false);
@@ -510,8 +545,15 @@ export function SeriesView({
   };
 
   useEffect(() => {
-    setFetchedBooks([]);
-    setLoading(providedBooks === undefined);
+    if (providedBooks !== undefined) {
+      setFetchedBooks([]);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+    const cached = readCachedSeriesBooks(series.id);
+    setFetchedBooks(cached ?? []);
+    setLoading(cached === null);
     setError(null);
   }, [series.id, providedBooks]);
 
@@ -539,6 +581,7 @@ export function SeriesView({
         });
         if (!cancelled) {
           setFetchedBooks(result);
+          writeCachedSeriesBooks(series.id, result);
         }
       } catch (err) {
         if (!cancelled) {

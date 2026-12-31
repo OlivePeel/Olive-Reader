@@ -1,6 +1,6 @@
 [package]
 name = "olive-reader"
-version = "1.4.0"
+version = "1.4.1"
 description = "All-in-one portable desktop reader for books, light novels, manga, comics, and documents."
 authors = ["OlivePeel"]
 edition = "2021"

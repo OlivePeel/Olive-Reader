@@ -83,43 +83,247 @@ import {
 
 type AppSurface = "menu" | "reader";
 
+const NAV_SESSION_STORAGE_KEY = "olivereader-nav-session-v1";
+const UI_SNAPSHOT_STORAGE_KEY = "olivereader-ui-snapshot-v1";
+
+interface UiSnapshotState {
+  settings: AppSettings;
+  categories: CategorySummary[];
+  shelves: ShelfSummary[];
+  books: BookListItem[];
+  seriesList: SeriesSummary[];
+  continueReadingBooks: BookListItem[];
+  lastActiveBook: BookListItem | null;
+  selectedSeries: SeriesSummary | null;
+  selectedBook: BookListItem | null;
+  anilistStatus: AniListAccountStatusDto | null;
+}
+
+function readUiSnapshot(): UiSnapshotState | null {
+  try {
+    const raw = sessionStorage.getItem(UI_SNAPSHOT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<Record<keyof UiSnapshotState, unknown>>;
+    if (!parsed || typeof parsed !== "object") return null;
+    const mergedSettings: AppSettings =
+      parsed.settings && typeof parsed.settings === "object"
+        ? { ...DEFAULT_SETTINGS, ...(parsed.settings as Partial<AppSettings>) }
+        : DEFAULT_SETTINGS;
+    return {
+      settings: mergedSettings,
+      categories: Array.isArray(parsed.categories)
+        ? (parsed.categories as CategorySummary[])
+        : [],
+      shelves: Array.isArray(parsed.shelves)
+        ? (parsed.shelves as ShelfSummary[])
+        : [],
+      books: Array.isArray(parsed.books) ? (parsed.books as BookListItem[]) : [],
+      seriesList: Array.isArray(parsed.seriesList)
+        ? (parsed.seriesList as SeriesSummary[])
+        : [],
+      continueReadingBooks: Array.isArray(parsed.continueReadingBooks)
+        ? (parsed.continueReadingBooks as BookListItem[])
+        : [],
+      lastActiveBook:
+        parsed.lastActiveBook && typeof parsed.lastActiveBook === "object"
+          ? (parsed.lastActiveBook as BookListItem)
+          : null,
+      selectedSeries:
+        parsed.selectedSeries && typeof parsed.selectedSeries === "object"
+          ? (parsed.selectedSeries as SeriesSummary)
+          : null,
+      selectedBook:
+        parsed.selectedBook && typeof parsed.selectedBook === "object"
+          ? (parsed.selectedBook as BookListItem)
+          : null,
+      anilistStatus:
+        parsed.anilistStatus && typeof parsed.anilistStatus === "object"
+          ? (parsed.anilistStatus as AniListAccountStatusDto)
+          : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeUiSnapshot(snapshot: UiSnapshotState): void {
+  try {
+    sessionStorage.setItem(UI_SNAPSHOT_STORAGE_KEY, JSON.stringify(snapshot));
+  } catch {
+    try {
+      sessionStorage.setItem(
+        UI_SNAPSHOT_STORAGE_KEY,
+        JSON.stringify({ ...snapshot, books: snapshot.books.slice(0, 200) })
+      );
+    } catch {
+      // Ignore storage quota / unavailability errors.
+    }
+  }
+}
+
+interface NavSessionState {
+  surface: AppSurface;
+  activeCategory: string;
+  activeShelfId: number | null;
+  selectedSeriesId: number | null;
+  selectedBookId: number | null;
+  suwayomiOpen: boolean;
+  viewMode: ViewMode;
+  searchQuery: string;
+}
+
+function readNavSession(): NavSessionState | null {
+  try {
+    const raw = sessionStorage.getItem(NAV_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<Record<keyof NavSessionState, unknown>>;
+    if (!parsed || typeof parsed !== "object") return null;
+    const surface: AppSurface =
+      parsed.surface === "reader" ? "reader" : "menu";
+    const activeCategory =
+      typeof parsed.activeCategory === "string" && parsed.activeCategory.trim()
+        ? parsed.activeCategory
+        : "all";
+    const activeShelfId =
+      typeof parsed.activeShelfId === "number" && Number.isFinite(parsed.activeShelfId)
+        ? parsed.activeShelfId
+        : null;
+    const selectedSeriesId =
+      typeof parsed.selectedSeriesId === "number" &&
+      Number.isFinite(parsed.selectedSeriesId)
+        ? parsed.selectedSeriesId
+        : null;
+    const selectedBookId =
+      typeof parsed.selectedBookId === "number" &&
+      Number.isFinite(parsed.selectedBookId)
+        ? parsed.selectedBookId
+        : null;
+    const suwayomiOpen = parsed.suwayomiOpen === true;
+    const viewMode: ViewMode =
+      parsed.viewMode === "list" ? "list" : "grid";
+    const searchQuery =
+      typeof parsed.searchQuery === "string" ? parsed.searchQuery : "";
+    return {
+      surface,
+      activeCategory,
+      activeShelfId,
+      selectedSeriesId,
+      selectedBookId,
+      suwayomiOpen,
+      viewMode,
+      searchQuery,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeNavSession(state: NavSessionState): void {
+  try {
+    sessionStorage.setItem(NAV_SESSION_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage unavailability.
+  }
+}
+
 export function App() {
-  const [surface, setSurface] = useState<AppSurface>("menu");
+  const initialNavRef = useRef<NavSessionState | null | undefined>(undefined);
+  if (initialNavRef.current === undefined) {
+    initialNavRef.current = readNavSession();
+  }
+  const initialNav = initialNavRef.current;
+
+  const initialSnapshotRef = useRef<UiSnapshotState | null | undefined>(undefined);
+  if (initialSnapshotRef.current === undefined) {
+    initialSnapshotRef.current = readUiSnapshot();
+  }
+  const initialSnapshot = initialSnapshotRef.current;
+
+  const initialSelectedSeries =
+    initialSnapshot?.selectedSeries &&
+    initialNav?.selectedSeriesId === initialSnapshot.selectedSeries.id
+      ? initialSnapshot.selectedSeries
+      : null;
+
+  const initialSelectedBook =
+    initialSnapshot?.selectedBook &&
+    initialNav?.selectedBookId === initialSnapshot.selectedBook.id
+      ? initialSnapshot.selectedBook
+      : null;
+
+  const initialSurface: AppSurface =
+    initialNav?.surface === "reader" && initialSelectedBook !== null
+      ? "reader"
+      : "menu";
+
+  const [navHydrated, setNavHydrated] = useState<boolean>(false);
+  const [isLibraryReady, setIsLibraryReady] = useState<boolean>(() =>
+    Boolean(initialSnapshot)
+  );
+  const [surface, setSurface] = useState<AppSurface>(initialSurface);
   const [paths, setPaths] = useState<PortablePathsDto | null>(null);
-  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
-  const [categories, setCategories] = useState<CategorySummary[]>([]);
+  const [settings, setSettings] = useState<AppSettings>(
+    initialSnapshot?.settings ?? DEFAULT_SETTINGS
+  );
+  const [categories, setCategories] = useState<CategorySummary[]>(
+    initialSnapshot?.categories ?? []
+  );
   const [librarySources, setLibrarySources] = useState<LibrarySourceDto[]>([]);
-  const [books, setBooks] = useState<BookListItem[]>([]);
-  const [continueReadingBooks, setContinueReadingBooks] = useState<BookListItem[]>([]);
-  const [lastActiveBook, setLastActiveBook] = useState<BookListItem | null>(null);
-  const [seriesList, setSeriesList] = useState<SeriesSummary[]>([]);
+  const [books, setBooks] = useState<BookListItem[]>(
+    initialSnapshot?.books ?? []
+  );
+  const [continueReadingBooks, setContinueReadingBooks] = useState<BookListItem[]>(
+    initialSnapshot?.continueReadingBooks ?? []
+  );
+  const [lastActiveBook, setLastActiveBook] = useState<BookListItem | null>(
+    initialSnapshot?.lastActiveBook ?? null
+  );
+  const [seriesList, setSeriesList] = useState<SeriesSummary[]>(
+    initialSnapshot?.seriesList ?? []
+  );
   const [statsSeriesList, setStatsSeriesList] = useState<SeriesSummary[]>([]);
-  const [shelves, setShelves] = useState<ShelfSummary[]>([]);
+  const [shelves, setShelves] = useState<ShelfSummary[]>(
+    initialSnapshot?.shelves ?? []
+  );
   const [customFonts, setCustomFonts] = useState<CustomFontEntry[]>([]);
 
-  const [activeCategory, setActiveCategory] = useState<string>("all");
-  const [activeShelfId, setActiveShelfId] = useState<number | null>(null);
-  const [selectedSeries, setSelectedSeries] = useState<SeriesSummary | null>(
-    null
+  const [activeCategory, setActiveCategory] = useState<string>(
+    initialNav?.activeCategory ?? "all"
   );
-  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [activeShelfId, setActiveShelfId] = useState<number | null>(
+    initialNav?.activeShelfId ?? null
+  );
+  const [selectedSeries, setSelectedSeries] = useState<SeriesSummary | null>(
+    initialSelectedSeries
+  );
+  const [searchQuery, setSearchQuery] = useState<string>(
+    initialNav?.searchQuery ?? ""
+  );
   const sortMode: SortMode = settings.librarySortMode;
-  const [viewMode, setViewMode] = useState<ViewMode>("grid");
+  const [viewMode, setViewMode] = useState<ViewMode>(
+    initialNav?.viewMode ?? "grid"
+  );
   const [isScanning, setIsScanning] = useState<boolean>(false);
   const [lastScan, setLastScan] = useState<ScanSummary | null>(null);
   const [coverVersion, setCoverVersion] = useState<number>(0);
   const [seriesDataVersion, setSeriesDataVersion] = useState<number>(0);
 
-  const [selectedBook, setSelectedBook] = useState<BookListItem | null>(null);
+  const [selectedBook, setSelectedBook] = useState<BookListItem | null>(
+    initialSelectedBook
+  );
   const [activeDrawer, setActiveDrawer] = useState<ReaderDrawerId | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [editingBook, setEditingBook] = useState<BookListItem | null>(null);
   const [editingSeries, setEditingSeries] = useState<SeriesSummary | null>(null);
 
   const [importOpen, setImportOpen] = useState<boolean>(false);
-  const [suwayomiOpen, setSuwayomiOpen] = useState<boolean>(false);
+  const [suwayomiOpen, setSuwayomiOpen] = useState<boolean>(
+    initialNav?.suwayomiOpen ?? false
+  );
   const [anilistOpen, setAniListOpen] = useState<boolean>(false);
-  const [anilistStatus, setAniListStatus] = useState<AniListAccountStatusDto | null>(null);
+  const [anilistStatus, setAniListStatus] = useState<AniListAccountStatusDto | null>(
+    initialSnapshot?.anilistStatus ?? null
+  );
   const [suwayomiQueue, setSuwayomiQueue] =
     useState<SuwayomiDownloadQueueSnapshot | null>(null);
   const [importInitialPaths, setImportInitialPaths] = useState<string[]>([]);
@@ -183,10 +387,49 @@ export function App() {
     index: number;
     navigating: boolean;
   }>({
-    entries: [{ kind: "category", categorySlug: "all" }],
+    entries: [
+      initialNav?.suwayomiOpen
+        ? { kind: "suwayomi" }
+        : initialSelectedSeries
+          ? {
+              kind: "series",
+              series: initialSelectedSeries,
+              parentCategory: initialNav?.activeCategory ?? "all",
+              parentShelfId: initialNav?.activeShelfId ?? null,
+            }
+          : initialNav && initialNav.activeShelfId !== null
+            ? { kind: "shelf", shelfId: initialNav.activeShelfId }
+            : { kind: "category", categorySlug: initialNav?.activeCategory ?? "all" },
+    ],
     index: 0,
     navigating: false,
   });
+
+  const hasQueriedInitialRef = useRef<boolean>(false);
+  const latestSnapshotRef = useRef<UiSnapshotState>({
+    settings,
+    categories,
+    shelves,
+    books,
+    seriesList,
+    continueReadingBooks,
+    lastActiveBook,
+    selectedSeries,
+    selectedBook,
+    anilistStatus,
+  });
+  latestSnapshotRef.current = {
+    settings,
+    categories,
+    shelves,
+    books,
+    seriesList,
+    continueReadingBooks,
+    lastActiveBook,
+    selectedSeries,
+    selectedBook,
+    anilistStatus,
+  };
 
   // Track Main Menu navigation history for Mouse Back/Forward buttons.
   useEffect(() => {
@@ -456,6 +699,7 @@ export function App() {
   // Bootstrap portable state, categories, series, shelves, linked folders, and custom fonts on startup.
   useEffect(() => {
     let active = true;
+    const savedNav = initialNavRef.current;
     (async () => {
       try {
         const [
@@ -469,6 +713,7 @@ export function App() {
           loadedContinue,
           loadedRecent,
           loadedAniList,
+          loadedRestoredBooks,
         ] = await Promise.all([
           getPortablePaths(),
           getSettings(),
@@ -480,23 +725,72 @@ export function App() {
           listBooks({ categorySlug: "continue", sort: "recent-read" }),
           listBooks({ sort: "recent-read", limit: 1 }),
           anilistGetStatus().catch(() => null),
+          savedNav?.surface === "reader" && savedNav.selectedBookId !== null
+            ? listBooksByIds([savedNav.selectedBookId]).catch(() => [])
+            : Promise.resolve([]),
         ]);
         if (!active) return;
         setPaths(loadedPaths);
         setSettings(loadedSettings);
         setCategories(loadedCategories);
         setLibrarySources(loadedSources);
-        setSeriesList(loadedSeries);
-        setContinueReadingBooks(loadedContinue);
-        const topRecent = loadedContinue[0] ?? loadedRecent[0];
-        if (
-          topRecent &&
-          (topRecent.lastReadAt !== null ||
-            topRecent.progressPercent > 0 ||
-            topRecent.readingStatus === "reading")
-        ) {
-          setLastActiveBook(topRecent);
+
+        const rawCategory = savedNav?.activeCategory ?? "all";
+        const restoredCategory =
+          rawCategory === "all" ||
+          rawCategory === "continue" ||
+          loadedCategories.some((c) => c.slug === rawCategory)
+            ? rawCategory
+            : "all";
+        if (restoredCategory !== rawCategory) {
+          setActiveCategory(restoredCategory);
         }
+
+        const rawShelfId = savedNav?.activeShelfId ?? null;
+        const restoredShelfId =
+          rawShelfId !== null && loadedShelves.some((s) => s.id === rawShelfId)
+            ? rawShelfId
+            : null;
+        if (restoredShelfId !== rawShelfId) {
+          setActiveShelfId(restoredShelfId);
+        }
+
+        const filteredSeries =
+          restoredCategory === "all" || restoredCategory === "continue"
+            ? loadedSeries
+            : loadedSeries.filter((s) => s.categorySlug === restoredCategory);
+        setSeriesList(filteredSeries);
+
+        if (savedNav?.selectedSeriesId !== null && savedNav?.selectedSeriesId !== undefined) {
+          const foundSeries = loadedSeries.find(
+            (s) => s.id === savedNav.selectedSeriesId
+          );
+          if (foundSeries) {
+            setSelectedSeries(foundSeries);
+          }
+        }
+
+        setContinueReadingBooks(loadedContinue);
+        const restoredBook =
+          savedNav?.surface === "reader" && savedNav.selectedBookId !== null
+            ? loadedRestoredBooks.find((b) => b.id === savedNav.selectedBookId) ?? null
+            : null;
+        if (restoredBook) {
+          setSelectedBook(restoredBook);
+          setLastActiveBook(restoredBook);
+          setSurface("reader");
+        } else {
+          const topRecent = loadedContinue[0] ?? loadedRecent[0];
+          if (
+            topRecent &&
+            (topRecent.lastReadAt !== null ||
+              topRecent.progressPercent > 0 ||
+              topRecent.readingStatus === "reading")
+          ) {
+            setLastActiveBook(topRecent);
+          }
+        }
+
         setShelves(loadedShelves);
         setCustomFonts(loadedFonts);
         if (loadedAniList) {
@@ -517,6 +811,11 @@ export function App() {
         }
       } catch (err) {
         console.error("Failed to initialize OliveReader:", err);
+      } finally {
+        if (active) {
+          setNavHydrated(true);
+          setIsLibraryReady(true);
+        }
       }
     })();
 
@@ -524,6 +823,61 @@ export function App() {
       active = false;
     };
   }, []);
+
+  // Persist active navigation state across F5 / Ctrl+R reloads (session-scoped).
+  useEffect(() => {
+    if (!navHydrated) return;
+    writeNavSession({
+      surface,
+      activeCategory,
+      activeShelfId,
+      selectedSeriesId: selectedSeries?.id ?? null,
+      selectedBookId: selectedBook?.id ?? null,
+      suwayomiOpen,
+      viewMode,
+      searchQuery,
+    });
+  }, [
+    navHydrated,
+    surface,
+    activeCategory,
+    activeShelfId,
+    selectedSeries,
+    selectedBook,
+    suwayomiOpen,
+    viewMode,
+    searchQuery,
+  ]);
+
+  // Persist UI snapshot cache in sessionStorage (debounced) and flush before F5 reload.
+  useEffect(() => {
+    if (!navHydrated) return;
+    const timer = window.setTimeout(() => {
+      writeUiSnapshot(latestSnapshotRef.current);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [
+    navHydrated,
+    settings,
+    categories,
+    shelves,
+    books,
+    seriesList,
+    continueReadingBooks,
+    lastActiveBook,
+    selectedSeries,
+    selectedBook,
+    anilistStatus,
+  ]);
+
+  useEffect(() => {
+    if (!navHydrated) return;
+    const handleBeforeUnload = () => {
+      writeUiSnapshot(latestSnapshotRef.current);
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [navHydrated]);
 
   // Keep sidebar AniList badge in sync with live OAuth sign-in events.
   useEffect(() => {
@@ -545,7 +899,18 @@ export function App() {
   }, []);
 
   // Query books and series whenever category, shelf, search, or sort changes.
+  // Run immediately on the first mount (no 90ms delay) to avoid cold-start flicker.
   useEffect(() => {
+    if (!hasQueriedInitialRef.current) {
+      hasQueriedInitialRef.current = true;
+      void refreshBooks(activeCategory, activeShelfId, searchQuery, sortMode).finally(
+        () => setIsLibraryReady(true)
+      );
+      if (activeShelfId === null) {
+        void refreshSeries(activeCategory);
+      }
+      return;
+    }
     const timer = window.setTimeout(() => {
       void refreshBooks(activeCategory, activeShelfId, searchQuery, sortMode);
       if (activeShelfId === null) {
@@ -1673,6 +2038,7 @@ export function App() {
           shelves={shelves}
           activeCategory={activeCategory}
           activeShelfId={activeShelfId}
+          isInitialLoading={!isLibraryReady}
           selectedSeries={activeSeries}
           searchQuery={searchQuery}
           searchShortcutLabel={formatShortcutLabel(

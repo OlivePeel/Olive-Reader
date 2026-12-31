@@ -272,7 +272,7 @@ fn scan_single_linked_file_with_mutex(
 
     let unchanged_hit = {
         let guard = db.lock().map_err(|_| ScanError::LockPoisoned)?;
-        if let Some((_id, old_size, old_mtime, old_missing, old_cover)) =
+        if let Some((_id, old_size, old_mtime, old_missing, old_cover, _old_series_id)) =
             get_book_scan_fingerprint(&guard, &stored_rel)?
         {
             if old_missing == 0
@@ -378,7 +378,7 @@ fn scan_root_tree_with_mutex(
 
             let unchanged_hit = {
                 let guard = db.lock().map_err(|_| ScanError::LockPoisoned)?;
-                if let Some((_id, old_size, old_mtime, old_missing, old_cover)) =
+                if let Some((_id, old_size, old_mtime, old_missing, old_cover, _old_series_id)) =
                     get_book_scan_fingerprint(&guard, &stored_rel)?
                 {
                     if old_missing == 0
@@ -569,6 +569,15 @@ fn scan_root_tree_with_mutex(
     };
     counters.missing += missing;
 
+    let has_nested_subfolders = discovered.iter().any(|item| item.local_rel.contains('/'));
+    let root_series_fallback = infer_linked_root_series_name(
+        source_id,
+        root_dir,
+        forced_category,
+        has_nested_subfolders,
+        !pruned_keys.is_empty(),
+    );
+
     for item in discovered {
         let (file_size, mtime_ms) = if item.is_folder {
             folder_fingerprint(&item.path)
@@ -576,9 +585,16 @@ fn scan_root_tree_with_mutex(
             file_fingerprint(&item.path)
         };
 
+        let (category_folder, series_name) = parse_hierarchy_for_mode(
+            &item.local_rel,
+            item.is_folder,
+            forced_category,
+            root_series_fallback.as_deref(),
+        );
+
         let unchanged_hit = {
             let guard = db.lock().map_err(|_| ScanError::LockPoisoned)?;
-            if let Some((_id, old_size, old_mtime, old_missing, old_cover)) =
+            if let Some((_id, old_size, old_mtime, old_missing, old_cover, old_series_id)) =
                 get_book_scan_fingerprint(&guard, &item.stored_rel)?
             {
                 old_missing == 0
@@ -586,6 +602,7 @@ fn scan_root_tree_with_mutex(
                     && old_mtime == mtime_ms
                     && mtime_ms > 0
                     && has_cover_on_disk(paths, &old_cover)
+                    && !(old_series_id.is_none() && series_name.is_some())
             } else {
                 false
             }
@@ -596,8 +613,6 @@ fn scan_root_tree_with_mutex(
             continue;
         }
 
-        let (category_folder, series_name) =
-            parse_hierarchy_for_mode(&item.local_rel, item.is_folder, forced_category);
         let title = if item.is_folder {
             clean_title_from_stem(
                 item.path
@@ -697,7 +712,7 @@ fn scan_single_linked_file(
     let stored_rel = format!("linked/{source_id}/{file_name}");
     let (file_size, mtime_ms) = file_fingerprint(file_path);
 
-    if let Some((_id, old_size, old_mtime, old_missing, old_cover)) =
+    if let Some((_id, old_size, old_mtime, old_missing, old_cover, _old_series_id)) =
         get_book_scan_fingerprint(conn, &stored_rel)?
     {
         if old_missing == 0
@@ -788,7 +803,7 @@ fn scan_root_tree(
             let stored_rel = format!("linked/{sid}/.");
             let (file_size, mtime_ms) = folder_fingerprint(root_dir);
 
-            if let Some((_id, old_size, old_mtime, old_missing, old_cover)) =
+            if let Some((_id, old_size, old_mtime, old_missing, old_cover, _old_series_id)) =
                 get_book_scan_fingerprint(conn, &stored_rel)?
             {
                 if old_missing == 0
@@ -958,6 +973,15 @@ fn scan_root_tree(
     let missing = mark_missing_for_source_except(conn, source_id, &seen_paths)?;
     counters.missing += missing;
 
+    let has_nested_subfolders = discovered.iter().any(|item| item.local_rel.contains('/'));
+    let root_series_fallback = infer_linked_root_series_name(
+        source_id,
+        root_dir,
+        forced_category,
+        has_nested_subfolders,
+        !pruned_keys.is_empty(),
+    );
+
     // Pass 2: upsert new or changed items (old vanished paths are now marked missing = 1).
     for item in discovered {
         let (file_size, mtime_ms) = if item.is_folder {
@@ -966,8 +990,15 @@ fn scan_root_tree(
             file_fingerprint(&item.path)
         };
 
+        let (category_folder, series_name) = parse_hierarchy_for_mode(
+            &item.local_rel,
+            item.is_folder,
+            forced_category,
+            root_series_fallback.as_deref(),
+        );
+
         // Fast path: skip hashing and cover extraction when size, mtime, and cover are intact.
-        if let Some((_id, old_size, old_mtime, old_missing, old_cover)) =
+        if let Some((_id, old_size, old_mtime, old_missing, old_cover, old_series_id)) =
             get_book_scan_fingerprint(conn, &item.stored_rel)?
         {
             if old_missing == 0
@@ -975,14 +1006,13 @@ fn scan_root_tree(
                 && old_mtime == mtime_ms
                 && mtime_ms > 0
                 && has_cover_on_disk(paths, &old_cover)
+                && !(old_series_id.is_none() && series_name.is_some())
             {
                 counters.unchanged += 1;
                 continue;
             }
         }
 
-        let (category_folder, series_name) =
-            parse_hierarchy_for_mode(&item.local_rel, item.is_folder, forced_category);
         let title = if item.is_folder {
             clean_title_from_stem(
                 item.path
@@ -1113,24 +1143,85 @@ fn clean_title_from_stem(stem: &str) -> String {
     }
 }
 
+fn is_generic_container_folder_name(folder_name: &str, forced_category: &str) -> bool {
+    let trimmed = folder_name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let cat_lower = forced_category.trim().to_ascii_lowercase();
+    if lower == cat_lower
+        || crate::portable::slugify_category(trimmed)
+            == crate::portable::slugify_category(forced_category)
+    {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "books"
+            | "book"
+            | "light novels"
+            | "light-novels"
+            | "lightnovels"
+            | "manga"
+            | "mangas"
+            | "comics"
+            | "comic"
+            | "documents"
+            | "document"
+            | "docs"
+            | "downloads"
+            | "desktop"
+            | "library"
+            | "ebooks"
+            | "e-books"
+            | "reading"
+            | "read"
+            | "media"
+            | "files"
+            | "novels"
+    )
+}
+
+fn infer_linked_root_series_name(
+    source_id: Option<i64>,
+    root_dir: &Path,
+    forced_category: Option<&str>,
+    has_nested_subfolders: bool,
+    has_pruned_children: bool,
+) -> Option<String> {
+    let _ = source_id?;
+    let cat_folder = forced_category?;
+    if has_nested_subfolders || has_pruned_children {
+        return None;
+    }
+    let name = root_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if is_generic_container_folder_name(name, cat_folder) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
 /// Extract `(category_folder, optional_series_name)` respecting either `root`
 /// mode (mirrors `./library/`) or `category` mode (entire source maps to one category).
 fn parse_hierarchy_for_mode(
     local_rel_path: &str,
     _is_folder: bool,
     forced_category: Option<&str>,
+    root_series_fallback: Option<&str>,
 ) -> (String, Option<String>) {
     let segments: Vec<&str> = local_rel_path.split('/').collect();
 
     if let Some(cat_folder) = forced_category {
         // In category mode, any parent folder becomes the Series name:
-        // `Vol 01.cbz` -> no series
+        // `Vol 01.cbz` -> `root_series_fallback` (when linking a flat series folder)
         // `Olive Quest/Vol 01.cbz` -> series "Olive Quest"
         // `Olive Quest/Arc 1/Ch 01` -> series "Olive Quest"
         let series = if segments.len() >= 2 {
             Some(segments[0].to_string())
         } else {
-            None
+            root_series_fallback.map(str::to_string)
         };
         return (cat_folder.to_string(), series);
     }
@@ -1570,5 +1661,172 @@ mod tests {
         assert_eq!(second.total, 3);
         assert_eq!(second.added, 0);
         assert_eq!(second.unchanged, 3);
+    }
+
+    #[test]
+    fn linked_series_folder_detects_folder_name_as_series_and_skips_generic_containers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = PortablePaths::from_root(tmp.path().join("OliveReader"));
+        paths.ensure_directories().expect("dirs");
+        let conn = open_and_migrate(&paths.db_path).expect("db");
+
+        // 1. Flat series folder with cbz files + image chapter folder
+        let csm_dir = tmp.path().join("Chainsaw Man");
+        let ch3_dir = csm_dir.join("Ch 03");
+        fs::create_dir_all(&ch3_dir).expect("csm dirs");
+        fs::write(csm_dir.join("Ch 01.cbz"), b"cbz1").expect("ch1");
+        fs::write(csm_dir.join("Ch 02.cbz"), b"cbz2").expect("ch2");
+        fs::write(ch3_dir.join("001.png"), b"png1").expect("ch3 png");
+
+        add_library_source(
+            &conn,
+            "Chainsaw Man",
+            &csm_dir.to_string_lossy(),
+            "category",
+            Some("manga"),
+        )
+        .expect("add csm");
+
+        // 2. Generic category folder name -> must NOT become a series
+        let books_dir = tmp.path().join("Books");
+        fs::create_dir_all(&books_dir).expect("books dir");
+        fs::write(books_dir.join("Dune.epub"), b"epub dune").expect("dune");
+        fs::write(books_dir.join("Hobbit.epub"), b"epub hobbit").expect("hobbit");
+
+        add_library_source(
+            &conn,
+            "Books",
+            &books_dir.to_string_lossy(),
+            "category",
+            Some("books"),
+        )
+        .expect("add books");
+
+        // 3. Collection folder with a nested subfolder + loose file
+        let collection_dir = tmp.path().join("My Collection");
+        let berserk_dir = collection_dir.join("Berserk");
+        fs::create_dir_all(&berserk_dir).expect("collection dirs");
+        fs::write(berserk_dir.join("Vol 01.cbz"), b"berserk1").expect("berserk");
+        fs::write(collection_dir.join("OneShot.cbz"), b"oneshot1").expect("oneshot");
+
+        add_library_source(
+            &conn,
+            "My Collection",
+            &collection_dir.to_string_lossy(),
+            "category",
+            Some("manga"),
+        )
+        .expect("add collection");
+
+        let db = Mutex::new(conn);
+        let first = scan_library_with_mutex(&paths, &db).expect("first scan");
+        assert_eq!(first.total, 7);
+        assert_eq!(first.added, 7);
+
+        {
+            let guard = db.lock().expect("lock");
+            let manga = list_books(
+                &guard,
+                &BookListQuery {
+                    category_slug: Some("manga".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("list manga");
+            assert_eq!(manga.len(), 5);
+
+            for expected_title in ["Ch 01", "Ch 02", "Ch 03"] {
+                let item = manga
+                    .iter()
+                    .find(|b| b.title == expected_title)
+                    .expect("csm chapter");
+                assert_eq!(
+                    item.series_name.as_deref(),
+                    Some("Chainsaw Man"),
+                    "expected {expected_title} to belong to Chainsaw Man"
+                );
+            }
+
+            let berserk = manga.iter().find(|b| b.title == "Vol 01").expect("berserk");
+            assert_eq!(berserk.series_name.as_deref(), Some("Berserk"));
+
+            let oneshot = manga.iter().find(|b| b.title == "OneShot").expect("oneshot");
+            assert_eq!(oneshot.series_name, None);
+
+            let books = list_books(
+                &guard,
+                &BookListQuery {
+                    category_slug: Some("books".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("list books");
+            assert_eq!(books.len(), 2);
+            assert!(books.iter().all(|b| b.series_name.is_none()));
+
+            // Simulate pre-fix indexed rows with series_id = NULL and verify backfill.
+            guard
+                .execute(
+                    "UPDATE books SET series_id = NULL WHERE title IN ('Ch 01', 'Ch 02', 'Ch 03')",
+                    [],
+                )
+                .expect("clear series_id");
+        }
+
+        let backfill = scan_library_with_mutex(&paths, &db).expect("backfill scan");
+        assert_eq!(backfill.updated, 3);
+        assert_eq!(backfill.unchanged, 4);
+
+        {
+            let guard = db.lock().expect("lock");
+            let manga = list_books(
+                &guard,
+                &BookListQuery {
+                    category_slug: Some("manga".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("list manga after backfill");
+            for expected_title in ["Ch 01", "Ch 02", "Ch 03"] {
+                let item = manga
+                    .iter()
+                    .find(|b| b.title == expected_title)
+                    .expect("csm chapter after backfill");
+                assert_eq!(item.series_name.as_deref(), Some("Chainsaw Man"));
+            }
+
+            // Verify a custom renamed series_id is NOT overwritten on rescan.
+            let manga_cat_id: i64 = guard
+                .query_row("SELECT id FROM categories WHERE slug = 'manga'", [], |r| {
+                    r.get(0)
+                })
+                .expect("manga cat id");
+            let custom_series_id =
+                crate::db::ensure_series(&guard, "Chainsaw Man Custom", manga_cat_id)
+                    .expect("custom series");
+            guard
+                .execute(
+                    "UPDATE books SET series_id = ?1 WHERE title = 'Ch 01'",
+                    [custom_series_id],
+                )
+                .expect("rename ch1 series");
+        }
+
+        let rescan = scan_library_with_mutex(&paths, &db).expect("steady rescan");
+        assert_eq!(rescan.total, 7);
+        assert_eq!(rescan.unchanged, 7);
+        assert_eq!(rescan.updated, 0);
+
+        let guard = db.lock().expect("lock");
+        let manga = list_books(
+            &guard,
+            &BookListQuery {
+                category_slug: Some("manga".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("list manga final");
+        let ch1 = manga.iter().find(|b| b.title == "Ch 01").expect("ch1 final");
+        assert_eq!(ch1.series_name.as_deref(), Some("Chainsaw Man Custom"));
     }
 }

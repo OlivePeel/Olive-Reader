@@ -208,7 +208,30 @@ export function SuwayomiView({
   onUpdateSettings,
   onBack,
 }: SuwayomiViewProps) {
-  const [activeTab, setActiveTab] = useState<"browse" | "updates" | "downloads" | "extensions">("browse");
+  const [activeTab, setActiveTab] = useState<"browse" | "updates" | "downloads" | "extensions">(() => {
+    try {
+      const saved = sessionStorage.getItem("olivereader-suwayomi-tab-v1");
+      if (
+        saved === "browse" ||
+        saved === "updates" ||
+        saved === "downloads" ||
+        saved === "extensions"
+      ) {
+        return saved;
+      }
+    } catch {
+      // Ignore storage unavailability.
+    }
+    return "browse";
+  });
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem("olivereader-suwayomi-tab-v1", activeTab);
+    } catch {
+      // Ignore storage unavailability.
+    }
+  }, [activeTab]);
   const [showConfig, setShowConfig] = useState<boolean>(false);
 
   // Updates tab state

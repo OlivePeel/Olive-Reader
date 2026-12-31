@@ -302,15 +302,15 @@ pub fn upsert_scanned_book_with_source(
     Ok((book_id, outcome))
 }
 
-/// Look up an indexed book's fast-scan fingerprint: `(id, file_size, file_mtime_ms, missing, cover_cache_path)`.
+/// Look up an indexed book's fast-scan fingerprint: `(id, file_size, file_mtime_ms, missing, cover_cache_path, series_id)`.
 pub fn get_book_scan_fingerprint(
     conn: &Connection,
     relative_path: &str,
-) -> Result<Option<(i64, i64, i64, i64, Option<String>)>> {
+) -> Result<Option<(i64, i64, i64, i64, Option<String>, Option<i64>)>> {
     conn.query_row(
-        "SELECT id, file_size, file_mtime_ms, missing, cover_cache_path FROM books WHERE relative_path = ?1",
+        "SELECT id, file_size, file_mtime_ms, missing, cover_cache_path, series_id FROM books WHERE relative_path = ?1",
         params![relative_path],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
     )
     .optional()
 }

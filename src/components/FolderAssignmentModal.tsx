@@ -88,7 +88,11 @@ export function FolderAssignmentModal({
 
   useEffect(() => {
     if (!open) return;
-    setKeepAsOneRoot(false);
+    setKeepAsOneRoot(
+      mode === "link" &&
+        Boolean(inspection.singleRootFolder) &&
+        inspection.folders.length === 0
+    );
     setLocalError(null);
     setShelfValue(initialShelfValue);
     setNewShelfName(initialNewShelfName);
@@ -120,7 +124,7 @@ export function FolderAssignmentModal({
     }
     setFileStates(nextFiles);
     setExpandedFolders(new Set());
-  }, [open, inspection, defaultSlug, initialShelfValue, initialNewShelfName]);
+  }, [open, mode, inspection, defaultSlug, initialShelfValue, initialNewShelfName]);
 
   useEffect(() => {
     if (!open) return;
@@ -630,10 +634,13 @@ export function FolderAssignmentModal({
         {/* Body */}
         <div className="drawer-body olive-scroll">
           <p className="desk-meta" style={{ marginTop: 0, marginBottom: 12 }}>
-            Multiple items were detected ({inspection.totalViewableFiles} viewable{" "}
-            {inspection.totalViewableFiles === 1 ? "file" : "files"} total). Choose
-            which library folder each item belongs in. Nested folders default to
-            staying inside their parent as series.
+            {keepAsOneRoot && inspection.singleRootFolder && mode === "link"
+              ? inspection.folders.length === 0
+                ? `Linking keeps all files inside grouped under "${inspection.singleRootFolder.name}" as a series (unless it matches the library folder name) and picks up new files on rescan.`
+                : `Linking keeps the whole folder in one library folder and turns subfolders inside into series automatically.`
+              : `Multiple items were detected (${inspection.totalViewableFiles} viewable ${
+                  inspection.totalViewableFiles === 1 ? "file" : "files"
+                } total). Choose which library folder each item belongs in. Each linked folder becomes a series automatically, and nested folders stay inside their parent as series.`}
           </p>
 
           {keepAsOneRoot && inspection.singleRootFolder ? (
