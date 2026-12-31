@@ -874,35 +874,64 @@ fn sanitize_filename_slug(input: &str) -> String {
 
 #[tauri::command]
 pub fn save_reading_progress(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     book_id: i64,
     reading_status: String,
     progress_percent: f64,
     progress_anchor: Option<String>,
 ) -> Result<ReadingProgressDto, String> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| "database lock poisoned".to_string())?;
-    save_reading_progress_impl(
-        &guard,
-        book_id,
-        &reading_status,
-        progress_percent,
-        progress_anchor,
-    )
+    let result = {
+        let guard = state
+            .db
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        save_reading_progress_impl(
+            &guard,
+            book_id,
+            &reading_status,
+            progress_percent,
+            progress_anchor,
+        )?
+    };
+    if result.reading_status == "completed" {
+        crate::commands::anilist::maybe_spawn_auto_sync_for_books(
+            app,
+            state.paths.clone(),
+            std::sync::Arc::clone(&state.db),
+            vec![book_id],
+        );
+    }
+    Ok(result)
 }
 
 #[tauri::command]
 pub fn batch_update_reading_progress(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     entries: Vec<BatchReadingProgressEntry>,
 ) -> Result<usize, String> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| "database lock poisoned".to_string())?;
-    batch_update_reading_progress_impl(&guard, &entries)
+    let count = {
+        let guard = state
+            .db
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        batch_update_reading_progress_impl(&guard, &entries)?
+    };
+    let completed_ids: Vec<i64> = entries
+        .iter()
+        .filter(|e| e.reading_status.eq_ignore_ascii_case("completed"))
+        .map(|e| e.book_id)
+        .collect();
+    if !completed_ids.is_empty() {
+        crate::commands::anilist::maybe_spawn_auto_sync_for_books(
+            app,
+            state.paths.clone(),
+            std::sync::Arc::clone(&state.db),
+            completed_ids,
+        );
+    }
+    Ok(count)
 }
 
 #[tauri::command]

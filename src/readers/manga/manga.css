@@ -188,14 +188,25 @@
   display: flex;
   align-items: safe center;
   justify-content: safe center;
-  padding: 12px 16px 12px calc(16px + var(--reader-rail-offset, 48px));
+  padding: 0 12px 0 calc(12px + var(--reader-rail-offset, 48px));
   transition: padding-left 160ms ease;
 }
 
-.manga-viewport.is-paged.is-fit-width,
-.manga-viewport.is-paged.is-custom {
+.manga-viewport.is-paged.is-fit-width {
   align-items: flex-start;
   justify-content: flex-start;
+}
+
+.manga-viewport.is-pannable {
+  cursor: grab;
+}
+
+.manga-viewport.is-panning {
+  cursor: grabbing;
+}
+
+.manga-viewport.is-loupe {
+  cursor: crosshair;
 }
 
 .manga-viewport.is-webtoon {
@@ -238,12 +249,16 @@
 .manga-viewport.is-fit-height .manga-spread-frame {
   max-height: 100%;
   max-width: none;
+  border-top: 0;
+  border-bottom: 0;
   margin: auto;
 }
 
 .manga-viewport.is-fit-screen .manga-spread-frame {
   max-height: 100%;
   max-width: 100%;
+  border-top: 0;
+  border-bottom: 0;
 }
 
 .manga-viewport.is-fit-width .manga-spread-frame {
@@ -254,6 +269,8 @@
 
 .manga-viewport.is-custom .manga-spread-frame {
   flex-shrink: 0;
+  max-width: none;
+  max-height: none;
   margin: auto;
 }
 
@@ -276,17 +293,21 @@
   max-width: none;
 }
 
-.manga-viewport.is-custom .manga-spread-frame.is-paired .manga-page-slot,
 .manga-viewport.is-fit-width .manga-spread-frame.is-paired .manga-page-slot {
   flex: 1 1 50%;
   max-width: 50%;
+}
+
+.manga-viewport.is-custom .manga-spread-frame.is-paired .manga-page-slot,
+.manga-viewport.is-custom .manga-spread-frame.is-solo .manga-page-slot {
+  flex: 0 0 auto;
+  max-width: none;
 }
 
 .manga-spread-frame.is-solo .manga-page-slot {
   max-width: 100%;
 }
 
-.manga-viewport.is-custom .manga-spread-frame.is-solo .manga-page-slot,
 .manga-viewport.is-fit-width .manga-spread-frame.is-solo .manga-page-slot {
   width: 100%;
 }
@@ -299,22 +320,26 @@
 
 /* Fit Modes for Paged View */
 .manga-viewport.is-fit-height .manga-page-img {
-  height: calc(100cqh - 28px);
+  height: 100cqh;
   width: auto;
   max-width: none;
 }
 
 .manga-viewport.is-fit-screen .manga-page-img {
-  max-height: calc(100cqh - 28px);
+  max-height: 100cqh;
   max-width: 100%;
   width: auto;
   height: auto;
 }
 
-.manga-viewport.is-fit-width .manga-page-img,
-.manga-viewport.is-custom .manga-page-img {
+.manga-viewport.is-fit-width .manga-page-img {
   width: 100%;
   height: auto;
+}
+
+.manga-viewport.is-custom .manga-page-img {
+  width: auto;
+  max-width: none;
 }
 
 .manga-spread-gutter {
@@ -460,7 +485,7 @@
 .manga-viewport.is-webtoon.is-fit-screen .manga-webtoon-img {
   width: auto;
   max-width: 100%;
-  max-height: calc(100cqh - 24px);
+  max-height: 100cqh;
 }
 
 .manga-page-placeholder {
@@ -562,16 +587,17 @@
 
 /* Expandable Hover + Drag-to-Scrub Bottom Progress Bar */
 .manga-progress-hit {
-  position: relative;
-  margin-left: var(--reader-rail-offset, 48px);
-  width: calc(100% - var(--reader-rail-offset, 48px));
+  position: absolute;
+  left: var(--reader-rail-offset, 48px);
+  right: 0;
+  bottom: 0;
   height: 16px;
+  z-index: 15;
   display: flex;
   align-items: flex-end;
-  flex-shrink: 0;
   user-select: none;
   touch-action: none;
-  transition: margin-left 160ms ease, width 160ms ease;
+  transition: left 160ms ease;
 }
 
 .manga-progress-hit.is-scrubbable {
@@ -581,16 +607,19 @@
 .manga-progress-track {
   position: relative;
   width: 100%;
-  height: 4px;
+  height: 12px;
   background-color: var(--bg-active);
   border-radius: 0;
-  transition: height 120ms ease;
+  opacity: 0;
+  transform: translateY(100%);
+  transition: transform 140ms ease, opacity 120ms ease;
 }
 
-.manga-progress-hit.is-scrubbable:hover .manga-progress-track,
-.manga-progress-hit.is-scrubbable:focus-visible .manga-progress-track,
+.manga-progress-hit:hover .manga-progress-track,
+.manga-progress-hit:focus-visible .manga-progress-track,
 .manga-progress-hit.is-dragging .manga-progress-track {
-  height: 12px;
+  opacity: 1;
+  transform: translateY(0);
 }
 
 .manga-progress-fill {
@@ -633,19 +662,106 @@
 
 .manga-scrub-tooltip {
   position: absolute;
-  bottom: 20px;
+  bottom: 18px;
   transform: translateX(-50%);
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 2px;
-  max-width: 220px;
-  padding: 5px 10px;
+  gap: 6px;
+  max-width: none;
+  padding: 6px;
   background-color: var(--bg-surface);
   border: 1px solid var(--border-strong);
   box-shadow: var(--page-elevation);
   pointer-events: none;
   z-index: 20;
+  border-radius: 0;
+}
+
+.manga-scrub-thumbs {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  background-color: var(--bg-page);
+  border: 1px solid var(--border-subtle);
+  padding: 2px;
+  border-radius: 0;
+}
+
+.manga-scrub-thumb-img {
+  display: block;
+  height: 144px;
+  width: auto;
+  max-width: 132px;
+  object-fit: contain;
+  border-radius: 0;
+}
+
+.manga-scrub-thumb-placeholder {
+  display: grid;
+  place-items: center;
+  width: 96px;
+  height: 144px;
+  background-color: var(--bg-desk);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  border-radius: 0;
+}
+
+.manga-scrub-caption {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 0 4px;
+}
+
+/* Magnifying Loupe Overlay */
+.manga-loupe {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 40;
+  width: 320px;
+  height: 320px;
+  border: 2px solid var(--accent);
+  background-color: var(--bg-page);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  overflow: hidden;
+  border-radius: 0;
+  opacity: 0;
+  will-change: transform;
+  contain: layout paint style;
+}
+
+.manga-loupe-img {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  max-width: none;
+  max-height: none;
+  transform-origin: 0 0;
+  will-change: transform;
+  pointer-events: none;
+  user-select: none;
+  border-radius: 0;
+}
+
+.manga-loupe-badge {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  padding: 2px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  border-top: 1px solid var(--border-strong);
+  border-left: 1px solid var(--border-strong);
   border-radius: 0;
 }
 

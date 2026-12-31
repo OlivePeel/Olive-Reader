@@ -44,6 +44,7 @@ export interface PortablePathsDto {
 export interface AppSettings {
   theme: ThemeId;
   libraryCardSize: LibraryCardSize;
+  librarySortMode: SortMode;
   bookLayout: BookLayoutMode;
   mangaDirection: MangaDirection;
   mangaLayout: MangaLayoutMode;
@@ -220,6 +221,7 @@ export interface SeriesSummary {
   completedCount: number;
   averageProgress: number;
   lastReadAt: string | null;
+  lastAddedAt?: string | null;
 }
 
 export interface ShelfSummary {
@@ -468,6 +470,88 @@ export interface SuwayomiExtensionDto {
   iconUrl: string | null;
 }
 
+export interface SuwayomiSeriesLinkDto {
+  seriesId: number;
+  seriesName: string;
+  categoryFolder: string;
+  suwayomiMangaId: number;
+  suwayomiSourceId: string;
+  mangaTitle: string;
+  lastCheckedAt: string | null;
+  lastKnownChapterNumber: number | null;
+  downloadedChapterCount: number;
+  updatedAt: string;
+}
+
+export interface SuwayomiSeriesUpdateDto {
+  link: SuwayomiSeriesLinkDto;
+  localBookCount: number;
+  remoteChapterCount: number;
+  newChapters: SuwayomiChapterItem[];
+  author: string | null;
+  description: string | null;
+  error: string | null;
+}
+
+export type AniListSyncUnit = "chapters" | "volumes";
+
+export type AniListRemoteStatus =
+  | "CURRENT"
+  | "COMPLETED"
+  | "PAUSED"
+  | "DROPPED"
+  | "PLANNING"
+  | "REPEATING";
+
+export interface AniListAccountStatusDto {
+  connected: boolean;
+  clientId: string;
+  viewerId: number | null;
+  viewerName: string | null;
+  viewerUrl: string | null;
+  autoSyncEnabled: boolean;
+}
+
+export interface AniListMediaSearchItem {
+  id: number;
+  title: string;
+  nativeTitle: string | null;
+  format: string;
+  status: string | null;
+  chapters: number | null;
+  volumes: number | null;
+  coverImage: string | null;
+  siteUrl: string | null;
+  userListStatus: string | null;
+  userProgress: number | null;
+  userProgressVolumes: number | null;
+}
+
+export interface AniListSeriesLinkDto {
+  seriesId: number;
+  seriesName: string;
+  anilistMediaId: number;
+  mediaTitle: string;
+  mediaFormat: string;
+  totalChapters: number | null;
+  totalVolumes: number | null;
+  syncUnit: AniListSyncUnit;
+  autoSync: boolean;
+  remoteStatus: AniListRemoteStatus;
+  lastSyncedProgress: number;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+export interface AniListSyncResultDto {
+  link: AniListSeriesLinkDto;
+  pushedProgress: number;
+  pushedStatus: AniListRemoteStatus;
+  skipped: boolean;
+  message: string;
+}
+
 export const THEME_OPTIONS: ReadonlyArray<{
   id: ThemeId;
   name: string;
@@ -523,6 +607,7 @@ export const LIBRARY_CARD_SIZE_OPTIONS: ReadonlyArray<{
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: "parchment-olive",
   libraryCardSize: "medium",
+  librarySortMode: "recent-read",
   bookLayout: "spread",
   mangaDirection: "ltr",
   mangaLayout: "spread",

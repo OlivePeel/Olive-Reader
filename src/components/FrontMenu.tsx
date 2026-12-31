@@ -18,6 +18,7 @@ import {
   Grid,
   Layers,
   Library,
+  Link2,
   List,
   Minus,
   Pencil,
@@ -33,6 +34,7 @@ import { formatFileSize, getBookCoverUrl } from "../lib/ipc";
 import { pickSeriesThumbnailForLoad } from "../lib/seriesThumbnail";
 import {
   LIBRARY_CARD_SIZE_OPTIONS,
+  type AniListAccountStatusDto,
   type AppSettings,
   type BookListItem,
   type CategorySummary,
@@ -93,9 +95,11 @@ interface FrontMenuProps {
   onOpenImport: (initialPaths?: string[], preferredCategoryFolder?: string) => void;
   suwayomiOpen: boolean;
   suwayomiQueue: SuwayomiDownloadQueueSnapshot | null;
+  anilistStatus?: AniListAccountStatusDto | null;
   settings: AppSettings;
   onOpenSuwayomi: () => void;
   onCloseSuwayomi: () => void;
+  onOpenAniList?: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onSuwayomiDownloaded: (result: SuwayomiBatchDownloadResult) => void;
   onCreateCategory: () => void;
@@ -149,9 +153,11 @@ export function FrontMenu({
   onOpenImport,
   suwayomiOpen,
   suwayomiQueue,
+  anilistStatus,
   settings,
   onOpenSuwayomi,
   onCloseSuwayomi,
+  onOpenAniList,
   onUpdateSettings,
   onSuwayomiDownloaded,
   onCreateCategory,
@@ -239,6 +245,43 @@ export function FrontMenu({
     }
     return map;
   }, [seriesList]);
+
+  const sortedSeriesList = useMemo(() => {
+    const compareNames = (a: SeriesSummary, b: SeriesSummary) =>
+      a.name.localeCompare(b.name, undefined, {
+        numeric: true,
+        sensitivity: "base",
+      });
+
+    const compareDescDate = (
+      aDate: string | null | undefined,
+      bDate: string | null | undefined
+    ) => {
+      const aHas = Boolean(aDate && aDate.trim());
+      const bHas = Boolean(bDate && bDate.trim());
+      if (aHas && bHas) {
+        if (aDate === bDate) return 0;
+        return (bDate as string).localeCompare(aDate as string);
+      }
+      if (aHas) return -1;
+      if (bHas) return 1;
+      return 0;
+    };
+
+    const copy = [...seriesList];
+    copy.sort((a, b) => {
+      if (sortMode === "recent-read") {
+        const diff = compareDescDate(a.lastReadAt, b.lastReadAt);
+        return diff !== 0 ? diff : compareNames(a, b);
+      }
+      if (sortMode === "recent-added") {
+        const diff = compareDescDate(a.lastAddedAt, b.lastAddedAt);
+        return diff !== 0 ? diff : compareNames(a, b);
+      }
+      return compareNames(a, b);
+    });
+    return copy;
+  }, [seriesList, sortMode]);
 
   const markCoverFailed = (bookId: number) => {
     setFailedCoverIds((prev) =>
@@ -381,6 +424,27 @@ export function FrontMenu({
               </span>
             ) : null}
           </button>
+
+          {onOpenAniList && (
+            <button
+              type="button"
+              className="rail-item"
+              onClick={onOpenAniList}
+              title={
+                anilistStatus?.connected
+                  ? `AniList connected as ${anilistStatus.viewerName ?? "user"}`
+                  : "Sign in to AniList and manage tracked series"
+              }
+            >
+              <span className="rail-item-left">
+                <Link2 size={15} strokeWidth={1.75} aria-hidden="true" />
+                <span className="rail-item-label">AniList</span>
+              </span>
+              <span className="rail-item-count">
+                {anilistStatus?.connected ? "Linked" : "Sign in"}
+              </span>
+            </button>
+          )}
 
           <div className="rail-section">
             <div className="rail-section-head">
@@ -682,9 +746,9 @@ export function FrontMenu({
               value={sortMode}
               onChange={(e) => onSortChange(e.target.value as SortMode)}
             >
+              <option value="recent-read">Recently Read</option>
               <option value="recent-added">Recently Added</option>
               <option value="title">Title A-Z</option>
-              <option value="recent-read">Recently Read</option>
             </select>
 
             <div className="segmented" role="group" aria-label="View mode">
@@ -969,7 +1033,7 @@ export function FrontMenu({
                 <section aria-label="Series collections">
                   <h2 className="section-heading">Series</h2>
                   <div className="series-strip">
-                    {seriesList.map((series) => {
+                    {sortedSeriesList.map((series) => {
                       const coverBookId =
                         pickedSeriesCovers[series.id] ?? series.coverBookId;
                       const showCover =

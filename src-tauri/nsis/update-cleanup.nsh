@@ -243,6 +243,8 @@ Function CleanExistingInstallPreservingLibrary
       StrCmp $CleanEntry "library.db-shm" data_enum_next
       StrCmp $CleanEntry "library.db-journal" data_enum_next
       StrCmp $CleanEntry "settings.json" data_enum_next
+      StrCmp $CleanEntry "anilist.json" data_enum_next
+      StrCmp $CleanEntry "suwayomi" data_enum_next
       StrCmp $CleanEntry "fonts" data_enum_next
       StrCmp $CleanEntry "exports" data_enum_next
       StrCmp $CleanEntry "cache" data_enum_next

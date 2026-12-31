@@ -954,7 +954,25 @@ mod tests {
         let version: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
             .expect("schema version");
-        assert_eq!(version, 6);
+        assert_eq!(version, 9);
+
+        let has_suwayomi_links_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'series_suwayomi_links'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check series_suwayomi_links");
+        assert_eq!(has_suwayomi_links_table, 1);
+
+        let has_anilist_links_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'series_anilist_links'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check series_anilist_links");
+        assert_eq!(has_anilist_links_table, 1);
 
         let has_cover_book_col: i64 = conn
             .query_row(

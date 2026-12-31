@@ -48,6 +48,7 @@ export interface MangaManifest {
   initialPageIndex: number;
   progressAnchor: string | null;
   readingStatus?: string;
+  coverOffset?: boolean;
   prevVolumeBookId: number | null;
   prevVolumeTitle: string | null;
   nextVolumeBookId: number | null;

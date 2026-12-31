@@ -9,6 +9,7 @@ import {
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { BarChart3, Check, Trash2, X } from "lucide-react";
+import { AniListModal } from "./components/AniListModal";
 import {
   AppContextMenu,
   type AppContextMenuState,
@@ -31,6 +32,7 @@ import {
   MOUSE_BACK_BUTTON,
   MOUSE_FORWARD_BUTTON,
   addSeriesToShelf,
+  anilistGetStatus,
   batchUpdateReadingProgress,
   copyMangaPageImage,
   createShelf,
@@ -62,6 +64,7 @@ import {
 } from "./lib/ipc";
 import {
   DEFAULT_SETTINGS,
+  type AniListAccountStatusDto,
   type AppSettings,
   type BookListItem,
   type CategorySummary,
@@ -100,7 +103,7 @@ export function App() {
     null
   );
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [sortMode, setSortMode] = useState<SortMode>("recent-added");
+  const sortMode: SortMode = settings.librarySortMode;
   const [viewMode, setViewMode] = useState<ViewMode>("grid");
   const [isScanning, setIsScanning] = useState<boolean>(false);
   const [lastScan, setLastScan] = useState<ScanSummary | null>(null);
@@ -115,6 +118,8 @@ export function App() {
 
   const [importOpen, setImportOpen] = useState<boolean>(false);
   const [suwayomiOpen, setSuwayomiOpen] = useState<boolean>(false);
+  const [anilistOpen, setAniListOpen] = useState<boolean>(false);
+  const [anilistStatus, setAniListStatus] = useState<AniListAccountStatusDto | null>(null);
   const [suwayomiQueue, setSuwayomiQueue] =
     useState<SuwayomiDownloadQueueSnapshot | null>(null);
   const [importInitialPaths, setImportInitialPaths] = useState<string[]>([]);
@@ -463,6 +468,7 @@ export function App() {
           loadedFonts,
           loadedContinue,
           loadedRecent,
+          loadedAniList,
         ] = await Promise.all([
           getPortablePaths(),
           getSettings(),
@@ -473,6 +479,7 @@ export function App() {
           loadCustomFonts(),
           listBooks({ categorySlug: "continue", sort: "recent-read" }),
           listBooks({ sort: "recent-read", limit: 1 }),
+          anilistGetStatus().catch(() => null),
         ]);
         if (!active) return;
         setPaths(loadedPaths);
@@ -492,6 +499,9 @@ export function App() {
         }
         setShelves(loadedShelves);
         setCustomFonts(loadedFonts);
+        if (loadedAniList) {
+          setAniListStatus(loadedAniList);
+        }
         document.documentElement.setAttribute(
           "data-theme",
           loadedSettings.theme
@@ -512,6 +522,25 @@ export function App() {
 
     return () => {
       active = false;
+    };
+  }, []);
+
+  // Keep sidebar AniList badge in sync with live OAuth sign-in events.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    listen<AniListAccountStatusDto>("anilist-auth-updated", (event) => {
+      if (!cancelled) setAniListStatus(event.payload);
+    })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
     };
   }, []);
 
@@ -1668,7 +1697,9 @@ export function App() {
           focusNewShelfTrigger={focusNewShelfTrigger}
           onSelectSeries={setSelectedSeries}
           onSearchChange={setSearchQuery}
-          onSortChange={setSortMode}
+          onSortChange={(nextSort) =>
+            handleUpdateSettings({ librarySortMode: nextSort })
+          }
           onViewModeChange={setViewMode}
           onLibraryCardSizeChange={(size) =>
             handleUpdateSettings({ libraryCardSize: size })
@@ -1677,16 +1708,25 @@ export function App() {
           onOpenImport={handleOpenImport}
           suwayomiOpen={suwayomiOpen}
           suwayomiQueue={suwayomiQueue}
+          anilistStatus={anilistStatus}
           settings={settings}
           onOpenSuwayomi={() => {
             setSettingsOpen(false);
             setStatsOpen(false);
+            setAniListOpen(false);
             setEditingBook(null);
             setEditingSeries(null);
             setSelectedSeries(null);
             setSuwayomiOpen(true);
           }}
           onCloseSuwayomi={() => setSuwayomiOpen(false)}
+          onOpenAniList={() => {
+            setSettingsOpen(false);
+            setStatsOpen(false);
+            setEditingBook(null);
+            setEditingSeries(null);
+            setAniListOpen(true);
+          }}
           onUpdateSettings={handleUpdateSettings}
           onSuwayomiDownloaded={(result) => {
             setLastScan(result.scan);
@@ -1767,7 +1807,12 @@ export function App() {
           categories={categories}
           shelves={shelves}
           librarySources={librarySources}
-          onClose={() => setSettingsOpen(false)}
+          onClose={() => {
+            setSettingsOpen(false);
+            void anilistGetStatus()
+              .then(setAniListStatus)
+              .catch(() => {});
+          }}
           onUpdateSettings={handleUpdateSettings}
           onOpenFolder={handleOpenFolder}
           onCreateCategory={() =>
@@ -2409,6 +2454,18 @@ export function App() {
             </div>
           </aside>
         </>
+      )}
+
+      {anilistOpen && (
+        <AniListModal
+          onClose={() => {
+            setAniListOpen(false);
+            void anilistGetStatus()
+              .then(setAniListStatus)
+              .catch(() => {});
+          }}
+          onStatusChange={setAniListStatus}
+        />
       )}
 
       {clipboardToast && (

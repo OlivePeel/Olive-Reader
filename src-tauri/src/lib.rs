@@ -80,6 +80,8 @@ pub fn run(paths: PortablePaths) {
             // Manga & Comic engine (Phase 1)
             commands::manga::open_manga_book,
             commands::manga::read_manga_page,
+            commands::manga::set_manga_cover_offset,
+            commands::manga::read_manga_page_thumbnail,
             commands::manga::copy_manga_page_to_clipboard,
             commands::manga::copy_png_bytes_to_clipboard,
             // Reflowable Book engine (Phase 2)
@@ -146,6 +148,12 @@ pub fn run(paths: PortablePaths) {
             commands::suwayomi::suwayomi_cancel_queued_download,
             commands::suwayomi::suwayomi_cancel_all_queued_downloads,
             commands::suwayomi::suwayomi_clear_finished_downloads,
+            commands::suwayomi::suwayomi_get_series_link,
+            commands::suwayomi::suwayomi_list_linked_series,
+            commands::suwayomi::suwayomi_link_series,
+            commands::suwayomi::suwayomi_unlink_series,
+            commands::suwayomi::suwayomi_check_series_updates,
+            commands::suwayomi::suwayomi_check_all_updates,
             commands::suwayomi::suwayomi_get_extension_repos,
             commands::suwayomi::suwayomi_set_extension_repos,
             commands::suwayomi::suwayomi_list_extensions,
@@ -155,6 +163,20 @@ pub fn run(paths: PortablePaths) {
             commands::suwayomi_runtime::suwayomi_start_bundled,
             commands::suwayomi_runtime::suwayomi_stop_bundled,
             commands::suwayomi_runtime::suwayomi_uninstall_bundled,
+            // AniList tracking & per-series auto-sync
+            commands::anilist::anilist_get_status,
+            commands::anilist::anilist_begin_oauth_login,
+            commands::anilist::anilist_connect,
+            commands::anilist::anilist_disconnect,
+            commands::anilist::anilist_set_global_auto_sync,
+            commands::anilist::anilist_search_media,
+            commands::anilist::anilist_get_series_link,
+            commands::anilist::anilist_get_book_series_link,
+            commands::anilist::anilist_list_linked_series,
+            commands::anilist::anilist_link_series,
+            commands::anilist::anilist_update_series_link,
+            commands::anilist::anilist_unlink_series,
+            commands::anilist::anilist_sync_series_now,
         ])
         .setup(move |app| {
             // Create the single main window explicitly with an isolated data_directory

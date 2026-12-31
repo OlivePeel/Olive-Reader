@@ -11,7 +11,7 @@ use reqwest::{Client, StatusCode};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -136,6 +136,7 @@ pub struct SuwayomiBatchDownloadResult {
 pub struct SuwayomiQueuedDownloadItem {
     pub queue_id: String,
     pub manga_id: i64,
+    pub source_id: String,
     pub series_title: String,
     pub author: Option<String>,
     pub description: Option<String>,
@@ -147,6 +148,33 @@ pub struct SuwayomiQueuedDownloadItem {
     pub page_index: usize,
     pub page_count: usize,
     pub relative_path: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuwayomiSeriesLinkDto {
+    pub series_id: i64,
+    pub series_name: String,
+    pub category_folder: String,
+    pub suwayomi_manga_id: i64,
+    pub suwayomi_source_id: String,
+    pub manga_title: String,
+    pub last_checked_at: Option<String>,
+    pub last_known_chapter_number: Option<f64>,
+    pub downloaded_chapter_count: usize,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuwayomiSeriesUpdateDto {
+    pub link: SuwayomiSeriesLinkDto,
+    pub local_book_count: usize,
+    pub remote_chapter_count: usize,
+    pub new_chapters: Vec<SuwayomiChapterItem>,
+    pub author: Option<String>,
+    pub description: Option<String>,
     pub error: Option<String>,
 }
 
@@ -216,6 +244,7 @@ impl SuwayomiDownloadQueueState {
     pub fn enqueue_chapters(
         &mut self,
         manga_id: i64,
+        source_id: &str,
         series_title: &str,
         author: Option<String>,
         description: Option<String>,
@@ -238,6 +267,7 @@ impl SuwayomiDownloadQueueState {
             self.items.push(SuwayomiQueuedDownloadItem {
                 queue_id,
                 manga_id,
+                source_id: source_id.to_string(),
                 series_title: series_title.to_string(),
                 author: author.clone(),
                 description: description.clone(),
@@ -395,7 +425,7 @@ fn build_http_client(timeout_secs: u64) -> Result<Client, String> {
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("OliveReader/1.3.1")
+        .user_agent(concat!("OliveReader/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("failed to initialize HTTP client: {e}"))
 }
@@ -1145,7 +1175,7 @@ pub async fn suwayomi_search_manga(
 
     for handle in handles {
         match handle.await {
-            Ok((source, Ok(result))) => {
+            Ok((_source, Ok(result))) => {
                 succeeded_sources += 1;
                 any_has_next_page |= result.has_next_page;
                 batches.push(result.mangas);
@@ -1181,14 +1211,11 @@ pub async fn suwayomi_search_manga(
     })
 }
 
-#[tauri::command]
-pub async fn suwayomi_get_manga_details(
-    state: State<'_, AppState>,
+async fn fetch_manga_details_inner(
+    client: &Client,
+    config: &SuwayomiConfig,
     manga_id: i64,
 ) -> Result<SuwayomiMangaDetails, String> {
-    let config = resolve_active_config(&state).await?;
-    let client = build_http_client(30)?;
-
     const FETCH_MANGA: &str = r#"
         mutation FetchManga($id: Int!) {
             fetchManga(input: { id: $id }) {
@@ -1253,7 +1280,7 @@ pub async fn suwayomi_get_manga_details(
     let mut manga_opt: Option<SuwayomiMangaItem> = None;
     let mut chapters_opt: Option<Vec<SuwayomiChapterItem>> = None;
 
-    if let Ok(data) = graphql_request(&client, &config, FETCH_MANGA, json!({ "id": manga_id })).await
+    if let Ok(data) = graphql_request(client, config, FETCH_MANGA, json!({ "id": manga_id })).await
     {
         manga_opt = data
             .get("fetchManga")
@@ -1262,7 +1289,7 @@ pub async fn suwayomi_get_manga_details(
     }
 
     if let Ok(data) =
-        graphql_request(&client, &config, FETCH_CHAPTERS, json!({ "mangaId": manga_id })).await
+        graphql_request(client, config, FETCH_CHAPTERS, json!({ "mangaId": manga_id })).await
     {
         chapters_opt = data
             .get("fetchChapters")
@@ -1272,7 +1299,7 @@ pub async fn suwayomi_get_manga_details(
     }
 
     if manga_opt.is_none() || chapters_opt.is_none() {
-        let fallback = graphql_request(&client, &config, QUERY_FALLBACK, json!({ "id": manga_id }))
+        let fallback = graphql_request(client, config, QUERY_FALLBACK, json!({ "id": manga_id }))
             .await?;
         if let Some(m) = fallback.get("manga") {
             if manga_opt.is_none() {
@@ -1296,6 +1323,685 @@ pub async fn suwayomi_get_manga_details(
     chapters.sort_by(|a, b| compare_chapter_numbers_asc(a.chapter_number, a.id, b.chapter_number, b.id));
 
     Ok(SuwayomiMangaDetails { manga, chapters })
+}
+
+#[tauri::command]
+pub async fn suwayomi_get_manga_details(
+    state: State<'_, AppState>,
+    manga_id: i64,
+) -> Result<SuwayomiMangaDetails, String> {
+    let config = resolve_active_config(&state).await?;
+    let client = build_http_client(30)?;
+    fetch_manga_details_inner(&client, &config, manga_id).await
+}
+
+fn parse_downloaded_chapter_ids(json_str: &str) -> HashSet<i64> {
+    serde_json::from_str::<Vec<i64>>(json_str)
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+fn serialize_downloaded_chapter_ids(ids: &HashSet<i64>) -> String {
+    let mut sorted: Vec<i64> = ids.iter().copied().collect();
+    sorted.sort_unstable();
+    serde_json::to_string(&sorted).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn extract_chapter_number_from_title(title: &str) -> Option<f64> {
+    let lower = title.to_ascii_lowercase();
+    for prefix in ["chapter", "ch.", "ch "] {
+        if let Some(pos) = lower.find(prefix) {
+            let rest = lower[pos + prefix.len()..].trim_start();
+            let num_str: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            let trimmed = num_str.trim_matches('.');
+            if !trimmed.is_empty() {
+                if let Ok(val) = trimmed.parse::<f64>() {
+                    if val.is_finite() && val >= 0.0 {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn diff_new_suwayomi_chapters(
+    remote_chapters: &[SuwayomiChapterItem],
+    downloaded_chapter_ids: &HashSet<i64>,
+    local_volume_numbers: &[f64],
+    local_titles: &[String],
+) -> Vec<SuwayomiChapterItem> {
+    let mut local_nums: Vec<f64> = local_volume_numbers
+        .iter()
+        .copied()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .collect();
+    let mut local_title_set: HashSet<String> = HashSet::new();
+
+    for title in local_titles {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() {
+            local_title_set.insert(trimmed.to_ascii_lowercase());
+            if let Some(n) = extract_chapter_number_from_title(trimmed) {
+                local_nums.push(n);
+            }
+        }
+    }
+
+    let mut missing: Vec<SuwayomiChapterItem> = remote_chapters
+        .iter()
+        .filter(|ch| {
+            if downloaded_chapter_ids.contains(&ch.id) {
+                return false;
+            }
+            if ch.chapter_number.is_finite() && ch.chapter_number >= 0.0 {
+                if local_nums
+                    .iter()
+                    .any(|n| (*n - ch.chapter_number).abs() < 1e-4)
+                {
+                    return false;
+                }
+            } else {
+                let name_norm = ch.name.trim().to_ascii_lowercase();
+                if !name_norm.is_empty() && local_title_set.contains(&name_norm) {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    missing.sort_by(|a, b| {
+        compare_chapter_numbers_asc(a.chapter_number, a.id, b.chapter_number, b.id)
+    });
+    missing
+}
+
+pub(crate) fn get_series_suwayomi_link_inner(
+    conn: &Connection,
+    series_id: i64,
+) -> Result<Option<SuwayomiSeriesLinkDto>, String> {
+    use rusqlite::OptionalExtension as _;
+    conn.query_row(
+        "SELECT
+            l.series_id,
+            s.name,
+            c.folder_name,
+            l.suwayomi_manga_id,
+            l.suwayomi_source_id,
+            l.manga_title,
+            l.last_checked_at,
+            l.last_known_chapter_number,
+            l.downloaded_chapter_ids_json,
+            l.updated_at
+         FROM series_suwayomi_links l
+         INNER JOIN series s ON s.id = l.series_id
+         INNER JOIN categories c ON c.id = s.category_id
+         WHERE l.series_id = ?1",
+        rusqlite::params![series_id],
+        |row| {
+            let ids_json: String = row.get(8)?;
+            let count = parse_downloaded_chapter_ids(&ids_json).len();
+            Ok(SuwayomiSeriesLinkDto {
+                series_id: row.get(0)?,
+                series_name: row.get(1)?,
+                category_folder: row.get(2)?,
+                suwayomi_manga_id: row.get(3)?,
+                suwayomi_source_id: row.get(4)?,
+                manga_title: row.get(5)?,
+                last_checked_at: row.get(6)?,
+                last_known_chapter_number: row.get(7)?,
+                downloaded_chapter_count: count,
+                updated_at: row.get(9)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("failed to query Suwayomi link for series {series_id}: {e}"))
+}
+
+pub(crate) fn list_series_suwayomi_links_inner(
+    conn: &Connection,
+) -> Result<Vec<SuwayomiSeriesLinkDto>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                l.series_id,
+                s.name,
+                c.folder_name,
+                l.suwayomi_manga_id,
+                l.suwayomi_source_id,
+                l.manga_title,
+                l.last_checked_at,
+                l.last_known_chapter_number,
+                l.downloaded_chapter_ids_json,
+                l.updated_at
+             FROM series_suwayomi_links l
+             INNER JOIN series s ON s.id = l.series_id
+             INNER JOIN categories c ON c.id = s.category_id
+             ORDER BY lower(s.name) ASC",
+        )
+        .map_err(|e| format!("failed to prepare linked series query: {e}"))?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            let ids_json: String = row.get(8)?;
+            let count = parse_downloaded_chapter_ids(&ids_json).len();
+            Ok(SuwayomiSeriesLinkDto {
+                series_id: row.get(0)?,
+                series_name: row.get(1)?,
+                category_folder: row.get(2)?,
+                suwayomi_manga_id: row.get(3)?,
+                suwayomi_source_id: row.get(4)?,
+                manga_title: row.get(5)?,
+                last_checked_at: row.get(6)?,
+                last_known_chapter_number: row.get(7)?,
+                downloaded_chapter_count: count,
+                updated_at: row.get(9)?,
+            })
+        })
+        .map_err(|e| format!("failed to query linked series: {e}"))?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("failed to read linked series row: {e}"))?);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upsert_series_suwayomi_link_inner(
+    conn: &Connection,
+    series_id: i64,
+    manga_id: i64,
+    source_id: &str,
+    manga_title: &str,
+    target_category_folder: &str,
+    new_chapter_ids: &[i64],
+    latest_chapter_num: Option<f64>,
+) -> Result<SuwayomiSeriesLinkDto, String> {
+    use rusqlite::OptionalExtension as _;
+    let existing: Option<(i64, String, Option<String>, Option<f64>, String)> = conn
+        .query_row(
+            "SELECT suwayomi_manga_id, suwayomi_source_id, last_checked_at, last_known_chapter_number, downloaded_chapter_ids_json
+             FROM series_suwayomi_links
+             WHERE series_id = ?1",
+            rusqlite::params![series_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("failed to load existing Suwayomi link: {e}"))?;
+
+    let mut merged_ids: HashSet<i64> = HashSet::new();
+    let mut final_source_id = source_id.trim().to_string();
+    let mut final_last_checked: Option<String> = None;
+    let mut final_last_num: Option<f64> = latest_chapter_num.filter(|n| n.is_finite() && *n >= 0.0);
+
+    if let Some((old_manga_id, old_source_id, old_checked, old_num, old_ids_json)) = existing {
+        if old_manga_id == manga_id {
+            merged_ids = parse_downloaded_chapter_ids(&old_ids_json);
+            if final_source_id.is_empty() {
+                final_source_id = old_source_id;
+            }
+            final_last_checked = old_checked;
+            if let Some(prev_n) = old_num.filter(|n| n.is_finite() && *n >= 0.0) {
+                final_last_num = Some(final_last_num.map_or(prev_n, |cur| cur.max(prev_n)));
+            }
+        }
+    }
+
+    for &cid in new_chapter_ids {
+        merged_ids.insert(cid);
+    }
+
+    let ids_json = serialize_downloaded_chapter_ids(&merged_ids);
+    let now = chrono::Utc::now().to_rfc3339();
+
+    conn.execute(
+        "INSERT INTO series_suwayomi_links (
+            series_id,
+            suwayomi_manga_id,
+            suwayomi_source_id,
+            manga_title,
+            target_category_folder,
+            last_checked_at,
+            last_known_chapter_number,
+            downloaded_chapter_ids_json,
+            updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(series_id) DO UPDATE SET
+            suwayomi_manga_id = excluded.suwayomi_manga_id,
+            suwayomi_source_id = excluded.suwayomi_source_id,
+            manga_title = excluded.manga_title,
+            target_category_folder = excluded.target_category_folder,
+            last_checked_at = excluded.last_checked_at,
+            last_known_chapter_number = excluded.last_known_chapter_number,
+            downloaded_chapter_ids_json = excluded.downloaded_chapter_ids_json,
+            updated_at = excluded.updated_at",
+        rusqlite::params![
+            series_id,
+            manga_id,
+            final_source_id,
+            manga_title.trim(),
+            target_category_folder.trim(),
+            final_last_checked,
+            final_last_num,
+            ids_json,
+            now
+        ],
+    )
+    .map_err(|e| format!("failed to upsert Suwayomi series link: {e}"))?;
+
+    get_series_suwayomi_link_inner(conn, series_id)?
+        .ok_or_else(|| "linked series not found after upsert".to_string())
+}
+
+pub(crate) fn delete_series_suwayomi_link_inner(
+    conn: &Connection,
+    series_id: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM series_suwayomi_links WHERE series_id = ?1",
+        rusqlite::params![series_id],
+    )
+    .map_err(|e| format!("failed to delete Suwayomi series link: {e}"))?;
+    Ok(())
+}
+
+struct SeriesLocalSnapshot {
+    link: SuwayomiSeriesLinkDto,
+    downloaded_ids: HashSet<i64>,
+    local_volume_numbers: Vec<f64>,
+    local_titles: Vec<String>,
+}
+
+fn load_series_local_snapshot(
+    conn: &Connection,
+    series_id: i64,
+) -> Result<SeriesLocalSnapshot, String> {
+    let link = get_series_suwayomi_link_inner(conn, series_id)?
+        .ok_or_else(|| format!("Series {series_id} is not linked to a Suwayomi manga."))?;
+    let ids_json: String = conn
+        .query_row(
+            "SELECT downloaded_chapter_ids_json FROM series_suwayomi_links WHERE series_id = ?1",
+            rusqlite::params![series_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("failed to load downloaded chapter IDs: {e}"))?;
+    let downloaded_ids = parse_downloaded_chapter_ids(&ids_json);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT volume_number, title
+             FROM books
+             WHERE series_id = ?1 AND missing = 0",
+        )
+        .map_err(|e| format!("failed to prepare local series books query: {e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params![series_id], |r| {
+            Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| format!("failed to query local series books: {e}"))?;
+
+    let mut local_volume_numbers = Vec::new();
+    let mut local_titles = Vec::new();
+    for r in rows {
+        let (vol, title) = r.map_err(|e| format!("failed to read local book row: {e}"))?;
+        if let Some(v) = vol.filter(|n| n.is_finite() && *n >= 0.0) {
+            local_volume_numbers.push(v);
+        }
+        local_titles.push(title);
+    }
+
+    Ok(SeriesLocalSnapshot {
+        link,
+        downloaded_ids,
+        local_volume_numbers,
+        local_titles,
+    })
+}
+
+fn record_series_check_timestamp(
+    conn: &Connection,
+    series_id: i64,
+    remote_max_chapter: Option<f64>,
+) -> Result<Option<SuwayomiSeriesLinkDto>, String> {
+    let now = chrono::Utc::now().to_rfc3339();
+    conn.execute(
+        "UPDATE series_suwayomi_links
+         SET last_checked_at = ?1,
+             last_known_chapter_number = COALESCE(?2, last_known_chapter_number),
+             updated_at = ?1
+         WHERE series_id = ?3",
+        rusqlite::params![now, remote_max_chapter, series_id],
+    )
+    .map_err(|e| format!("failed to update check timestamp: {e}"))?;
+    get_series_suwayomi_link_inner(conn, series_id)
+}
+
+fn auto_link_completed_downloads(
+    conn: &Connection,
+    done_items: &[SuwayomiQueuedDownloadItem],
+) {
+    use rusqlite::OptionalExtension as _;
+    struct Group {
+        source_id: String,
+        relative_paths: Vec<String>,
+        chapter_ids: Vec<i64>,
+        max_chapter_num: Option<f64>,
+    }
+
+    let mut groups: BTreeMap<(i64, String, String), Group> = BTreeMap::new();
+    for item in done_items {
+        let key = (
+            item.manga_id,
+            item.series_title.clone(),
+            item.target_category_folder.clone(),
+        );
+        let entry = groups.entry(key).or_insert_with(|| Group {
+            source_id: String::new(),
+            relative_paths: Vec::new(),
+            chapter_ids: Vec::new(),
+            max_chapter_num: None,
+        });
+        if entry.source_id.is_empty() && !item.source_id.trim().is_empty() {
+            entry.source_id = item.source_id.trim().to_string();
+        }
+        if let Some(ref rel) = item.relative_path {
+            entry.relative_paths.push(rel.clone());
+        }
+        entry.chapter_ids.push(item.chapter_id);
+        if item.chapter_number.is_finite() && item.chapter_number >= 0.0 {
+            entry.max_chapter_num = Some(
+                entry
+                    .max_chapter_num
+                    .map_or(item.chapter_number, |cur| cur.max(item.chapter_number)),
+            );
+        }
+    }
+
+    for ((manga_id, series_title, cat_folder), group) in groups {
+        let mut resolved_series_id: Option<i64> = None;
+        for rel in &group.relative_paths {
+            if let Ok(Some(sid)) = conn
+                .query_row(
+                    "SELECT series_id FROM books WHERE relative_path = ?1 AND series_id IS NOT NULL LIMIT 1",
+                    rusqlite::params![rel],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+            {
+                resolved_series_id = Some(sid);
+                break;
+            }
+        }
+        if resolved_series_id.is_none() {
+            resolved_series_id = conn
+                .query_row(
+                    "SELECT s.id
+                     FROM series s
+                     INNER JOIN categories c ON c.id = s.category_id
+                     WHERE lower(s.name) = lower(?1) AND lower(c.folder_name) = lower(?2)
+                     LIMIT 1",
+                    rusqlite::params![series_title, cat_folder],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .unwrap_or(None);
+        }
+
+        if let Some(series_id) = resolved_series_id {
+            if let Err(err) = upsert_series_suwayomi_link_inner(
+                conn,
+                series_id,
+                manga_id,
+                &group.source_id,
+                &series_title,
+                &cat_folder,
+                &group.chapter_ids,
+                group.max_chapter_num,
+            ) {
+                logging::warn(&format!(
+                    "Failed to auto-link series '{series_title}' ({series_id}) to Suwayomi manga {manga_id}: {err}"
+                ));
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn suwayomi_get_series_link(
+    state: State<'_, AppState>,
+    series_id: i64,
+) -> Result<Option<SuwayomiSeriesLinkDto>, String> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    get_series_suwayomi_link_inner(&guard, series_id)
+}
+
+#[tauri::command]
+pub fn suwayomi_list_linked_series(
+    state: State<'_, AppState>,
+) -> Result<Vec<SuwayomiSeriesLinkDto>, String> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    list_series_suwayomi_links_inner(&guard)
+}
+
+#[tauri::command]
+pub fn suwayomi_link_series(
+    state: State<'_, AppState>,
+    series_id: i64,
+    manga_id: i64,
+    source_id: String,
+    manga_title: String,
+) -> Result<SuwayomiSeriesLinkDto, String> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    let cat_folder: String = guard
+        .query_row(
+            "SELECT c.folder_name
+             FROM series s
+             INNER JOIN categories c ON c.id = s.category_id
+             WHERE s.id = ?1",
+            rusqlite::params![series_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("series {series_id} not found: {e}"))?;
+    upsert_series_suwayomi_link_inner(
+        &guard,
+        series_id,
+        manga_id,
+        &source_id,
+        &manga_title,
+        &cat_folder,
+        &[],
+        None,
+    )
+}
+
+#[tauri::command]
+pub fn suwayomi_unlink_series(
+    state: State<'_, AppState>,
+    series_id: i64,
+) -> Result<(), String> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    delete_series_suwayomi_link_inner(&guard, series_id)
+}
+
+#[tauri::command]
+pub async fn suwayomi_check_series_updates(
+    state: State<'_, AppState>,
+    series_id: i64,
+) -> Result<SuwayomiSeriesUpdateDto, String> {
+    let snapshot = {
+        let guard = state
+            .db
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        load_series_local_snapshot(&guard, series_id)?
+    };
+
+    let config = resolve_active_config(&state).await?;
+    let client = build_http_client(30)?;
+    let details =
+        fetch_manga_details_inner(&client, &config, snapshot.link.suwayomi_manga_id).await?;
+
+    let remote_max = details
+        .chapters
+        .iter()
+        .map(|c| c.chapter_number)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .fold(None::<f64>, |acc, n| Some(acc.map_or(n, |cur| cur.max(n))));
+
+    let new_chapters = diff_new_suwayomi_chapters(
+        &details.chapters,
+        &snapshot.downloaded_ids,
+        &snapshot.local_volume_numbers,
+        &snapshot.local_titles,
+    );
+
+    let updated_link = {
+        let guard = state
+            .db
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        record_series_check_timestamp(&guard, series_id, remote_max)?.unwrap_or(snapshot.link)
+    };
+
+    Ok(SuwayomiSeriesUpdateDto {
+        link: updated_link,
+        local_book_count: snapshot.local_titles.len(),
+        remote_chapter_count: details.chapters.len(),
+        new_chapters,
+        author: details.manga.author,
+        description: details.manga.description,
+        error: None,
+    })
+}
+
+#[tauri::command]
+pub async fn suwayomi_check_all_updates(
+    state: State<'_, AppState>,
+) -> Result<Vec<SuwayomiSeriesUpdateDto>, String> {
+    let snapshots = {
+        let guard = state
+            .db
+            .lock()
+            .map_err(|_| "database lock poisoned".to_string())?;
+        let links = list_series_suwayomi_links_inner(&guard)?;
+        let mut snaps = Vec::with_capacity(links.len());
+        for link in links {
+            if let Ok(snap) = load_series_local_snapshot(&guard, link.series_id) {
+                snaps.push(snap);
+            }
+        }
+        snaps
+    };
+
+    if snapshots.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let config = resolve_active_config(&state).await?;
+    let client = build_http_client(30)?;
+    let mut handles = Vec::with_capacity(snapshots.len());
+
+    for snap in snapshots {
+        let cli = client.clone();
+        let cfg = config.clone();
+        handles.push(tauri::async_runtime::spawn(async move {
+            let res = fetch_manga_details_inner(&cli, &cfg, snap.link.suwayomi_manga_id).await;
+            (snap, res)
+        }));
+    }
+
+    let mut out = Vec::with_capacity(handles.len());
+    for handle in handles {
+        match handle.await {
+            Ok((snap, Ok(details))) => {
+                let remote_max = details
+                    .chapters
+                    .iter()
+                    .map(|c| c.chapter_number)
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .fold(None::<f64>, |acc, n| Some(acc.map_or(n, |cur| cur.max(n))));
+
+                let new_chapters = diff_new_suwayomi_chapters(
+                    &details.chapters,
+                    &snap.downloaded_ids,
+                    &snap.local_volume_numbers,
+                    &snap.local_titles,
+                );
+
+                let updated_link = state
+                    .db
+                    .lock()
+                    .ok()
+                    .and_then(|guard| {
+                        record_series_check_timestamp(&guard, snap.link.series_id, remote_max)
+                            .ok()
+                            .flatten()
+                    })
+                    .unwrap_or(snap.link);
+
+                out.push(SuwayomiSeriesUpdateDto {
+                    link: updated_link,
+                    local_book_count: snap.local_titles.len(),
+                    remote_chapter_count: details.chapters.len(),
+                    new_chapters,
+                    author: details.manga.author,
+                    description: details.manga.description,
+                    error: None,
+                });
+            }
+            Ok((snap, Err(err))) => {
+                out.push(SuwayomiSeriesUpdateDto {
+                    local_book_count: snap.local_titles.len(),
+                    link: snap.link,
+                    remote_chapter_count: 0,
+                    new_chapters: Vec::new(),
+                    author: None,
+                    description: None,
+                    error: Some(err),
+                });
+            }
+            Err(join_err) => {
+                logging::warn(&format!("Suwayomi update check task join error: {join_err}"));
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.link
+            .series_name
+            .to_ascii_lowercase()
+            .cmp(&b.link.series_name.to_ascii_lowercase())
+    });
+    Ok(out)
 }
 
 #[tauri::command]
@@ -1944,6 +2650,21 @@ async fn run_download_queue_worker(
                     "Suwayomi queue auto-rescan finished: total={} added={} updated={} unchanged={} missing={}",
                     summary.total, summary.added, summary.updated, summary.unchanged, summary.missing
                 ));
+                let done_items: Vec<SuwayomiQueuedDownloadItem> = queue
+                    .lock()
+                    .map(|g| {
+                        g.items
+                            .iter()
+                            .filter(|i| i.status == "done")
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !done_items.is_empty() {
+                    if let Ok(conn) = db.lock() {
+                        auto_link_completed_downloads(&conn, &done_items);
+                    }
+                }
                 if let Ok(mut guard) = queue.lock() {
                     guard.is_scanning = false;
                     guard.last_scan = Some(summary.clone());
@@ -1969,6 +2690,7 @@ pub async fn suwayomi_enqueue_downloads(
     app: AppHandle,
     state: State<'_, AppState>,
     manga_id: i64,
+    source_id: Option<String>,
     series_title: String,
     author: Option<String>,
     description: Option<String>,
@@ -1989,6 +2711,7 @@ pub async fn suwayomi_enqueue_downloads(
     if clean_series.is_empty() {
         return Err("Series title is required.".to_string());
     }
+    let clean_source_id = source_id.unwrap_or_default();
 
     let queue = Arc::clone(&state.suwayomi_queue);
     let (snapshot, should_spawn) = {
@@ -1997,6 +2720,7 @@ pub async fn suwayomi_enqueue_downloads(
             .map_err(|_| "download queue lock poisoned".to_string())?;
         guard.enqueue_chapters(
             manga_id,
+            clean_source_id.trim(),
             clean_series,
             author,
             description,
@@ -2467,6 +3191,7 @@ mod tests {
         let mut q = SuwayomiDownloadQueueState::default();
         let added = q.enqueue_chapters(
             42,
+            "src-1",
             "Delicious in Dungeon",
             Some("Ryoko Kui".to_string()),
             None,
@@ -2625,5 +3350,97 @@ mod tests {
             keys,
             vec![("1", 10), ("2", 20), ("1", 11), ("1", 12), ("2", 21)]
         );
+    }
+
+    fn make_chapter(id: i64, name: &str, chapter_number: f64) -> SuwayomiChapterItem {
+        SuwayomiChapterItem {
+            id,
+            name: name.to_string(),
+            chapter_number,
+            upload_date: None,
+            scanlator: None,
+            page_count: 0,
+            is_read: false,
+        }
+    }
+
+    #[test]
+    fn diff_new_suwayomi_chapters_filters_by_id_number_and_decimals() {
+        let remote = vec![
+            make_chapter(101, "Chapter 1", 1.0),
+            make_chapter(102, "Chapter 2", 2.0),
+            make_chapter(103, "Ch. 4 - Extra", 4.0),
+            make_chapter(104, "Chapter 12.5", 12.5),
+            make_chapter(105, "Chapter 13", 13.0),
+            make_chapter(106, "Bonus One-Shot", -1.0),
+            make_chapter(107, "Special Epilogue", -1.0),
+        ];
+
+        let mut downloaded_ids = HashSet::new();
+        downloaded_ids.insert(101); // Matched by chapter_id
+
+        let local_vols = vec![2.0, 12.5]; // Matched by volume_number (int + decimal)
+        let local_titles = vec![
+            "Ch 004 - Side Story".to_string(), // Matched by title fallback number
+            "Bonus One-Shot".to_string(),      // Matched unnumbered exact title
+        ];
+
+        let missing = diff_new_suwayomi_chapters(&remote, &downloaded_ids, &local_vols, &local_titles);
+        let ids: Vec<i64> = missing.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![105, 107]);
+    }
+
+    #[test]
+    fn series_suwayomi_link_upsert_merges_ids_and_cascades_on_delete() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        crate::db::migrations::run_migrations(&conn).expect("migrations");
+        let now = chrono::Utc::now().to_rfc3339();
+        let cat_id: i64 = conn
+            .query_row("SELECT id FROM categories WHERE slug = 'manga'", [], |r| r.get(0))
+            .expect("manga category");
+        conn.execute(
+            "INSERT INTO series (name, category_id, created_at) VALUES ('Test Series', ?1, ?2)",
+            rusqlite::params![cat_id, now],
+        )
+        .expect("insert series");
+        let series_id = conn.last_insert_rowid();
+
+        let first = upsert_series_suwayomi_link_inner(
+            &conn,
+            series_id,
+            555,
+            "src-en",
+            "Test Series Manga",
+            "Manga",
+            &[10, 11],
+            Some(2.0),
+        )
+        .expect("first upsert");
+        assert_eq!(first.downloaded_chapter_count, 2);
+        assert_eq!(first.last_known_chapter_number, Some(2.0));
+        assert_eq!(first.suwayomi_source_id, "src-en");
+
+        // Second upsert with overlapping id 11 and new id 12 should merge and keep source_id.
+        let second = upsert_series_suwayomi_link_inner(
+            &conn,
+            series_id,
+            555,
+            "",
+            "Test Series Manga",
+            "Manga",
+            &[11, 12],
+            Some(3.0),
+        )
+        .expect("second upsert");
+        assert_eq!(second.downloaded_chapter_count, 3);
+        assert_eq!(second.last_known_chapter_number, Some(3.0));
+        assert_eq!(second.suwayomi_source_id, "src-en");
+
+        // Deleting series must cascade-delete the link row.
+        conn.execute("DELETE FROM series WHERE id = ?1", rusqlite::params![series_id])
+            .expect("delete series");
+        let after_del = get_series_suwayomi_link_inner(&conn, series_id).expect("query after del");
+        assert!(after_del.is_none());
     }
 }

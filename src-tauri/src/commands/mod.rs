@@ -1,3 +1,4 @@
+pub mod anilist;
 pub mod annotations;
 pub mod book;
 pub mod library_manage;

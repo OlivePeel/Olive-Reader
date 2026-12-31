@@ -5,6 +5,8 @@ use crate::protocol::cache::shared_resource_cache;
 use base64::Engine as _;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
 use tauri::State;
 
 /// Per-page metadata serialized to `MangaReader.tsx`.
@@ -53,6 +55,7 @@ pub struct MangaManifest {
     pub initial_page_index: u32,
     pub progress_anchor: Option<String>,
     pub reading_status: String,
+    pub cover_offset: bool,
     pub prev_volume_book_id: Option<i64>,
     pub prev_volume_title: Option<String>,
     pub next_volume_book_id: Option<i64>,
@@ -86,6 +89,7 @@ struct BookRecordRow {
     reading_status: String,
     progress_percent: f64,
     progress_anchor: Option<String>,
+    manga_cover_offset: Option<i64>,
     missing: bool,
 }
 
@@ -224,6 +228,7 @@ fn load_book_record(conn: &Connection, book_id: i64) -> Result<BookRecordRow, St
                 b.reading_status,
                 b.progress_percent,
                 b.progress_anchor,
+                b.manga_cover_offset,
                 b.missing
              FROM books b
              INNER JOIN categories c ON c.id = b.category_id
@@ -245,7 +250,8 @@ fn load_book_record(conn: &Connection, book_id: i64) -> Result<BookRecordRow, St
                     reading_status: r.get(10)?,
                     progress_percent: r.get(11)?,
                     progress_anchor: r.get(12)?,
-                    missing: r.get::<_, i64>(13)? != 0,
+                    manga_cover_offset: r.get(13)?,
+                    missing: r.get::<_, i64>(14)? != 0,
                 })
             },
         )
@@ -390,6 +396,7 @@ pub fn open_manga_book(state: State<'_, AppState>, book_id: i64) -> Result<Manga
         initial_page_index,
         progress_anchor: initial_progress_anchor,
         reading_status: record.reading_status,
+        cover_offset: record.manga_cover_offset.map(|v| v != 0).unwrap_or(true),
         prev_volume_book_id: prev_volume.as_ref().map(|(id, _)| *id),
         prev_volume_title: prev_volume.map(|(_, t)| t),
         next_volume_book_id: next_volume.as_ref().map(|(id, _)| *id),
@@ -432,6 +439,148 @@ pub fn read_manga_page(
     .map_err(|e| e.to_string())?;
 
     Ok(encode_payload_to_dto(book_id, &entry_path, &payload))
+}
+
+pub(crate) fn set_manga_cover_offset_inner(
+    conn: &Connection,
+    book_id: i64,
+    cover_offset: bool,
+) -> Result<(), String> {
+    let flag: i64 = if cover_offset { 1 } else { 0 };
+    conn.execute(
+        "UPDATE books SET manga_cover_offset = ?1 WHERE id = ?2",
+        params![flag, book_id],
+    )
+    .map_err(|e| format!("failed to persist manga cover offset: {e}"))?;
+    Ok(())
+}
+
+/// Persist the per-book two-page spread cover offset ("Shift Spread +1") setting.
+#[tauri::command]
+pub fn set_manga_cover_offset(
+    state: State<'_, AppState>,
+    book_id: i64,
+    cover_offset: bool,
+) -> Result<(), String> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    set_manga_cover_offset_inner(&guard, book_id, cover_offset)
+}
+
+const THUMB_CACHE_MAX_ENTRIES: usize = 96;
+
+#[derive(Default)]
+struct ThumbCache {
+    entries: HashMap<(i64, String, u32), String>,
+    order: VecDeque<(i64, String, u32)>,
+}
+
+impl ThumbCache {
+    fn get(&mut self, key: &(i64, String, u32)) -> Option<String> {
+        let val = self.entries.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(val)
+    }
+
+    fn insert(&mut self, key: (i64, String, u32), value: String) {
+        if self.entries.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        } else if self.entries.len() >= THUMB_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
+
+fn shared_thumb_cache() -> &'static Mutex<ThumbCache> {
+    static CACHE: OnceLock<Mutex<ThumbCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ThumbCache::default()))
+}
+
+/// Downscale an image to at most `max_height` pixels tall and encode it as JPEG for fast scrubber previews.
+pub fn generate_thumbnail_jpeg(bytes: &[u8], max_height: u32) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("failed to decode page image for thumbnail: {e}"))?;
+    let (orig_w, orig_h) = (img.width(), img.height());
+    if orig_w == 0 || orig_h == 0 {
+        return Err("image dimensions must be non-zero".to_string());
+    }
+    let target_h = orig_h.min(max_height.max(64));
+    let target_w = ((orig_w as f64 / orig_h as f64) * target_h as f64)
+        .round()
+        .max(1.0) as u32;
+    let resized = if target_h < orig_h || target_w < orig_w {
+        img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgb = resized.to_rgb8();
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 78);
+    encoder
+        .encode_image(&rgb)
+        .map_err(|e| format!("failed to encode JPEG thumbnail: {e}"))?;
+    Ok(out)
+}
+
+/// Return a cached base64 JPEG data URL thumbnail for a manga/comic page scrubber preview.
+#[tauri::command]
+pub fn read_manga_page_thumbnail(
+    state: State<'_, AppState>,
+    book_id: i64,
+    entry_path: String,
+    max_height: Option<u32>,
+) -> Result<String, String> {
+    let clean_entry = crate::formats::archive::sanitize_entry_path(&entry_path)
+        .map_err(|e| e.to_string())?;
+    let clamped_h = max_height.unwrap_or(180).clamp(64, 320);
+    let cache_key = (book_id, clean_entry.clone(), clamped_h);
+
+    if let Ok(mut guard) = shared_thumb_cache().lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            return Ok(hit);
+        }
+    }
+
+    let cache = shared_resource_cache();
+    let payload = if let Some(cached) = cache.get(book_id, &clean_entry) {
+        cached
+    } else {
+        let target = {
+            let guard = state
+                .db
+                .lock()
+                .map_err(|_| "database lock poisoned".to_string())?;
+            crate::protocol::cache::resolve_book_stream_target(&state.paths, &guard, book_id)
+                .map_err(|e| e.to_string())?
+        };
+        crate::protocol::cache::stream_book_resource_resolved(
+            cache,
+            book_id,
+            &target,
+            &clean_entry,
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    let jpeg_bytes = generate_thumbnail_jpeg(&payload.bytes, clamped_h)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+    let data_url = format!("data:image/jpeg;base64,{b64}");
+
+    if let Ok(mut guard) = shared_thumb_cache().lock() {
+        guard.insert(cache_key, data_url.clone());
+    }
+    Ok(data_url)
 }
 
 const PNG_SIGNATURE: &[u8; 8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -811,5 +960,58 @@ mod tests {
         );
         assert!(crate::formats::archive::sanitize_entry_path("../secret.png").is_err());
         assert!(crate::formats::archive::sanitize_entry_path("/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn generate_thumbnail_jpeg_resizes_tall_image_and_preserves_aspect_ratio() {
+        let mut png_bytes = Vec::new();
+        {
+            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+            use image::ImageEncoder as _;
+            let rgba = image::RgbaImage::from_pixel(400, 800, image::Rgba([120, 140, 100, 255]));
+            PngEncoder::new_with_quality(
+                &mut png_bytes,
+                CompressionType::Fast,
+                FilterType::NoFilter,
+            )
+            .write_image(rgba.as_raw(), 400, 800, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        }
+        let jpeg = generate_thumbnail_jpeg(&png_bytes, 180).expect("thumbnail should generate");
+        let decoded = image::load_from_memory(&jpeg).expect("jpeg should decode");
+        assert_eq!(decoded.width(), 90);
+        assert_eq!(decoded.height(), 180);
+    }
+
+    #[test]
+    fn manga_cover_offset_persists_in_sqlite() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        crate::db::migrations::run_migrations(&conn).expect("migrations");
+        let now = chrono::Utc::now().to_rfc3339();
+        let cat_id: i64 = conn
+            .query_row(
+                "SELECT id FROM categories WHERE slug = 'manga'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("manga category");
+        conn.execute(
+            "INSERT INTO books (title, relative_path, format, content_hash, category_id, added_at, updated_at, missing, is_folder, reading_status, progress_percent)
+             VALUES (?1, ?2, 'cbz', 'hash-test', ?3, ?4, ?4, 0, 0, 'unread', 0.0)",
+            params!["Test Manga", "Manga/test.cbz", cat_id, now],
+        )
+        .expect("insert book");
+        let book_id = conn.last_insert_rowid();
+
+        let initial = load_book_record(&conn, book_id).expect("load book");
+        assert_eq!(initial.manga_cover_offset, None);
+
+        set_manga_cover_offset_inner(&conn, book_id, false).expect("set false");
+        let updated_off = load_book_record(&conn, book_id).expect("load book off");
+        assert_eq!(updated_off.manga_cover_offset, Some(0));
+
+        set_manga_cover_offset_inner(&conn, book_id, true).expect("set true");
+        let updated_on = load_book_record(&conn, book_id).expect("load book on");
+        assert_eq!(updated_on.manga_cover_offset, Some(1));
     }
 }

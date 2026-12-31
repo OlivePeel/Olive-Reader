@@ -61,6 +61,7 @@ pub struct SeriesSummary {
     pub completed_count: i64,
     pub average_progress: f64,
     pub last_read_at: Option<String>,
+    pub last_added_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1282,7 +1283,8 @@ pub fn list_series_inner(
             COUNT(b.id) AS book_count,
             COALESCE(SUM(CASE WHEN b.reading_status = 'completed' THEN 1 ELSE 0 END), 0) AS completed_count,
             COALESCE(AVG(b.progress_percent), 0.0) AS average_progress,
-            MAX(b.last_read_at) AS last_read_at
+            MAX(b.last_read_at) AS last_read_at,
+            MAX(b.added_at) AS last_added_at
          FROM series s
          INNER JOIN categories c ON c.id = s.category_id
          INNER JOIN books b ON b.series_id = s.id AND b.missing = 0
@@ -1302,7 +1304,8 @@ pub fn list_series_inner(
             COUNT(b.id) AS book_count,
             COALESCE(SUM(CASE WHEN b.reading_status = 'completed' THEN 1 ELSE 0 END), 0) AS completed_count,
             COALESCE(AVG(b.progress_percent), 0.0) AS average_progress,
-            MAX(b.last_read_at) AS last_read_at
+            MAX(b.last_read_at) AS last_read_at,
+            MAX(b.added_at) AS last_added_at
          FROM series s
          INNER JOIN categories c ON c.id = s.category_id
          INNER JOIN books b ON b.series_id = s.id AND b.missing = 0
@@ -1328,6 +1331,7 @@ pub fn list_series_inner(
             completed_count: row.get(9)?,
             average_progress: row.get(10)?,
             last_read_at: row.get(11)?,
+            last_added_at: row.get(12)?,
         })
     };
 
@@ -1458,7 +1462,8 @@ fn fetch_series_summary_inner(
                 COUNT(b.id) AS book_count,
                 COALESCE(SUM(CASE WHEN b.reading_status = 'completed' THEN 1 ELSE 0 END), 0) AS completed_count,
                 COALESCE(AVG(b.progress_percent), 0.0) AS average_progress,
-                MAX(b.last_read_at) AS last_read_at
+                MAX(b.last_read_at) AS last_read_at,
+                MAX(b.added_at) AS last_added_at
              FROM series s
              INNER JOIN categories c ON c.id = s.category_id
              LEFT JOIN books b ON b.series_id = s.id AND b.missing = 0
@@ -1482,6 +1487,7 @@ fn fetch_series_summary_inner(
                     completed_count: row.get(9)?,
                     average_progress: row.get(10)?,
                     last_read_at: row.get(11)?,
+                    last_added_at: row.get(12)?,
                 })
             },
         )

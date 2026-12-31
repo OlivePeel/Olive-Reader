@@ -172,6 +172,44 @@ INSERT OR IGNORE INTO series_cover_books (series_id, book_id, added_at)
 SELECT id, cover_book_id, created_at FROM series WHERE cover_book_id IS NOT NULL;
 "#;
 
+const MIGRATION_007_MANGA_COVER_OFFSET: &str = r#"
+ALTER TABLE books ADD COLUMN manga_cover_offset INTEGER;
+"#;
+
+const MIGRATION_008_SERIES_SUWAYOMI_LINKS: &str = r#"
+CREATE TABLE IF NOT EXISTS series_suwayomi_links (
+    series_id                   INTEGER PRIMARY KEY REFERENCES series(id) ON DELETE CASCADE,
+    suwayomi_manga_id           INTEGER NOT NULL,
+    suwayomi_source_id          TEXT NOT NULL DEFAULT '',
+    manga_title                 TEXT NOT NULL,
+    target_category_folder      TEXT NOT NULL DEFAULT 'Manga',
+    last_checked_at             TEXT,
+    last_known_chapter_number   REAL,
+    downloaded_chapter_ids_json TEXT NOT NULL DEFAULT '[]',
+    updated_at                  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_series_suwayomi_manga ON series_suwayomi_links(suwayomi_manga_id);
+"#;
+
+const MIGRATION_009_SERIES_ANILIST_LINKS: &str = r#"
+CREATE TABLE IF NOT EXISTS series_anilist_links (
+    series_id            INTEGER PRIMARY KEY REFERENCES series(id) ON DELETE CASCADE,
+    anilist_media_id     INTEGER NOT NULL,
+    media_title          TEXT NOT NULL,
+    media_format         TEXT NOT NULL DEFAULT 'MANGA',
+    total_chapters       INTEGER,
+    total_volumes        INTEGER,
+    sync_unit            TEXT NOT NULL DEFAULT 'chapters' CHECK (sync_unit IN ('chapters', 'volumes')),
+    auto_sync            INTEGER NOT NULL DEFAULT 1,
+    remote_status        TEXT NOT NULL DEFAULT 'CURRENT',
+    last_synced_progress INTEGER NOT NULL DEFAULT 0,
+    last_synced_at       TEXT,
+    last_error           TEXT,
+    updated_at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_series_anilist_media ON series_anilist_links(anilist_media_id);
+"#;
+
 pub fn run_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -255,6 +293,37 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     if current_version < 6 {
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (6, ?1)",
+            params![now],
+        )?;
+    }
+
+    let has_manga_cover_offset_col: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('books') WHERE name = 'manga_cover_offset'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_manga_cover_offset_col {
+        conn.execute_batch(MIGRATION_007_MANGA_COVER_OFFSET)?;
+    }
+    if current_version < 7 {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
+            params![now],
+        )?;
+    }
+
+    conn.execute_batch(MIGRATION_008_SERIES_SUWAYOMI_LINKS)?;
+    if current_version < 8 {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?1)",
+            params![now],
+        )?;
+    }
+
+    conn.execute_batch(MIGRATION_009_SERIES_ANILIST_LINKS)?;
+    if current_version < 9 {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, ?1)",
             params![now],
         )?;
     }

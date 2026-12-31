@@ -22,6 +22,7 @@ import {
   Maximize2,
   MoveHorizontal,
   MoveVertical,
+  Search,
   SkipBack,
   SkipForward,
   Square,
@@ -39,6 +40,8 @@ import {
   isModalOverlayOpen,
   matchesAnyMouseShortcut,
   matchesAnyShortcut,
+  readMangaPageThumbnail,
+  setMangaCoverOffset,
 } from "../../lib/ipc";
 import {
   computeProgressPercent,
@@ -127,10 +130,19 @@ export interface MangaReaderProps {
   onUpdateSettings?: (patch: Partial<AppSettings>) => void;
 }
 
-const MIN_ZOOM_PERCENT = 50;
-const MAX_ZOOM_PERCENT = 250;
+const MIN_ZOOM_PERCENT = 15;
+const MAX_ZOOM_PERCENT = 400;
 const ZOOM_STEP_PERCENT = 15;
+const WHEEL_ZOOM_STEP_PERCENT = 10;
+const FIT_CATCH_TOLERANCE_PERCENT = 2;
+const WHEEL_FIT_CATCH_HOLD_MS = 220;
 const CLIENT_BLOB_CACHE_LIMIT = 28;
+const THUMB_CACHE_LIMIT = 120;
+const LOUPE_SIZE = 320;
+const LOUPE_MIN_ZOOM = 1.5;
+const LOUPE_MAX_ZOOM = 4.0;
+const LOUPE_ZOOM_STEP = 0.25;
+const LOUPE_TAP_THRESHOLD_MS = 220;
 
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -180,6 +192,7 @@ export function MangaReader({
   );
   const [fitMode, setFitMode] = useState<MangaFitMode>("fit-height");
   const [zoomPercent, setZoomPercent] = useState<number>(100);
+  const [liveZoomPercent, setLiveZoomPercent] = useState<number>(100);
   const [currentPageIndex, setCurrentPageIndex] = useState<number>(0);
   const [toolbarRevealed, setToolbarRevealed] = useState<boolean>(false);
   const [chaptersMenuOpen, setChaptersMenuOpen] = useState<boolean>(false);
@@ -219,6 +232,7 @@ export function MangaReader({
   currentPageIndexRef.current = currentPageIndex;
 
   const stageScrollRef = useRef<HTMLDivElement | null>(null);
+  const spreadFrameRef = useRef<HTMLDivElement | null>(null);
   const webtoonRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const toolbarRef = useRef<HTMLElement | null>(null);
   const chaptersWrapRef = useRef<HTMLDivElement | null>(null);
@@ -226,6 +240,154 @@ export function MangaReader({
   const progressTrackRef = useRef<HTMLDivElement | null>(null);
   const [scrubRawFraction, setScrubRawFraction] = useState<number | null>(null);
   const [isDraggingScrub, setIsDraggingScrub] = useState<boolean>(false);
+  const [scrubThumbs, setScrubThumbs] = useState<Record<string, string>>({});
+  const thumbCacheRef = useRef<Map<string, string>>(new Map());
+  const thumbDebounceRef = useRef<number | null>(null);
+
+  const [isPannable, setIsPannable] = useState<boolean>(false);
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const suppressNextClickRef = useRef<boolean>(false);
+  const fitCatchHoldRef = useRef<{ until: number; direction: -1 | 1 } | null>(null);
+  const refNaturalHeightRef = useRef<number>(1400);
+  const panRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+    moved: boolean;
+  } | null>(null);
+
+  const [loupePinned, setLoupePinned] = useState<boolean>(false);
+  const [loupeHeld, setLoupeHeld] = useState<boolean>(false);
+  const loupeZoomRef = useRef<number>(2.25);
+  const loupeElRef = useRef<HTMLDivElement | null>(null);
+  const loupeImgRef = useRef<HTMLImageElement | null>(null);
+  const loupeBadgeRef = useRef<HTMLSpanElement | null>(null);
+  const loupeRafRef = useRef<number | null>(null);
+  const loupePendingRef = useRef<{
+    x: number;
+    y: number;
+    img: HTMLImageElement | null;
+  } | null>(null);
+  const loupeLastImgSrcRef = useRef<string>("");
+  const loupeLastImgDimsRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const loupeKeyDownAtRef = useRef<number | null>(null);
+  const lastPointerClientRef = useRef<{ x: number; y: number } | null>(null);
+  const loupeActive = loupePinned || loupeHeld;
+
+  const hideLoupeOverlay = useCallback(() => {
+    if (loupeRafRef.current !== null) {
+      cancelAnimationFrame(loupeRafRef.current);
+      loupeRafRef.current = null;
+    }
+    loupePendingRef.current = null;
+    if (loupeElRef.current) {
+      loupeElRef.current.style.opacity = "0";
+    }
+  }, []);
+
+  const findPageImgAt = useCallback(
+    (
+      clientX: number,
+      clientY: number,
+      target: EventTarget | null
+    ): HTMLImageElement | null => {
+      if (
+        target instanceof HTMLImageElement &&
+        (target.classList.contains("manga-page-img") ||
+          target.classList.contains("manga-webtoon-img"))
+      ) {
+        return target;
+      }
+
+      if (layout !== "webtoon") {
+        const imgs = spreadFrameRef.current?.querySelectorAll("img.manga-page-img");
+        if (imgs) {
+          for (const node of imgs) {
+            const img = node as HTMLImageElement;
+            const r = img.getBoundingClientRect();
+            if (
+              clientX >= r.left &&
+              clientX <= r.right &&
+              clientY >= r.top &&
+              clientY <= r.bottom
+            ) {
+              return img;
+            }
+          }
+        }
+        return null;
+      }
+
+      const elements = document.elementsFromPoint(clientX, clientY);
+      return (
+        elements.find(
+          (el): el is HTMLImageElement =>
+            el instanceof HTMLImageElement &&
+            el.classList.contains("manga-webtoon-img")
+        ) ?? null
+      );
+    },
+    [layout]
+  );
+
+  const renderLoupeNow = useCallback(() => {
+    loupeRafRef.current = null;
+    const pending = loupePendingRef.current;
+    const el = loupeElRef.current;
+    const imgEl = loupeImgRef.current;
+    if (!pending || !pending.img || !el || !imgEl) {
+      if (el) el.style.opacity = "0";
+      return;
+    }
+
+    const src = pending.img.currentSrc || pending.img.src;
+    const rect = pending.img.getBoundingClientRect();
+    if (!src || rect.width <= 0 || rect.height <= 0) {
+      el.style.opacity = "0";
+      return;
+    }
+
+    if (loupeLastImgSrcRef.current !== src) {
+      loupeLastImgSrcRef.current = src;
+      imgEl.src = src;
+    }
+    const prevDims = loupeLastImgDimsRef.current;
+    if (
+      Math.abs(rect.width - prevDims.w) > 0.5 ||
+      Math.abs(rect.height - prevDims.h) > 0.5
+    ) {
+      loupeLastImgDimsRef.current = { w: rect.width, h: rect.height };
+      imgEl.style.width = `${rect.width}px`;
+      imgEl.style.height = `${rect.height}px`;
+    }
+
+    const zoom = loupeZoomRef.current;
+    const maxLeft = Math.max(8, window.innerWidth - LOUPE_SIZE - 8);
+    const maxTop = Math.max(8, window.innerHeight - LOUPE_SIZE - 8);
+    const boxX = Math.min(maxLeft, Math.max(8, pending.x - LOUPE_SIZE / 2));
+    const boxY = Math.min(maxTop, Math.max(8, pending.y - LOUPE_SIZE / 2));
+    const tx = LOUPE_SIZE / 2 - (pending.x - rect.left) * zoom;
+    const ty = LOUPE_SIZE / 2 - (pending.y - rect.top) * zoom;
+
+    el.style.transform = `translate3d(${Math.round(boxX)}px, ${Math.round(boxY)}px, 0)`;
+    imgEl.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${zoom})`;
+    el.style.opacity = "1";
+    if (loupeBadgeRef.current) {
+      loupeBadgeRef.current.textContent = `${zoom.toFixed(2).replace(/\.?0+$/, "")}x`;
+    }
+  }, []);
+
+  const scheduleLoupeFrame = useCallback(
+    (x: number, y: number, img: HTMLImageElement | null) => {
+      loupePendingRef.current = { x, y, img };
+      if (loupeRafRef.current === null) {
+        loupeRafRef.current = requestAnimationFrame(renderLoupeNow);
+      }
+    },
+    [renderLoupeNow]
+  );
 
   const revokeAllCachedBlobs = useCallback(() => {
     for (const url of blobCacheRef.current.values()) {
@@ -245,6 +407,47 @@ export function MangaReader({
     };
   }, [revokeAllCachedBlobs]);
 
+  const updateCoverOffset = useCallback(
+    (next: boolean) => {
+      setCoverOffset(next);
+      if (isTauriRuntime()) {
+        void setMangaCoverOffset(book.id, next).catch(() => {});
+      }
+    },
+    [book.id]
+  );
+
+  const getCurrentZoomPercent = useCallback((): number => {
+    return fitMode === "custom" ? zoomPercent : liveZoomPercent;
+  }, [fitMode, liveZoomPercent, zoomPercent]);
+
+  const getFitHeightZoomPercent = useCallback((): number | null => {
+    if (layout === "webtoon") return null;
+    const stage = stageScrollRef.current;
+    if (!stage || stage.clientHeight <= 0) return null;
+    const img = spreadFrameRef.current?.querySelector(
+      "img.manga-page-img"
+    ) as HTMLImageElement | null;
+    const natH =
+      img && img.naturalHeight > 0 ? img.naturalHeight : refNaturalHeightRef.current;
+    if (natH <= 0) return null;
+    return Math.max(
+      MIN_ZOOM_PERCENT,
+      Math.min(MAX_ZOOM_PERCENT, Math.round((stage.clientHeight / natH) * 100))
+    );
+  }, [layout]);
+
+  const snapToDefaultFit = useCallback(() => {
+    setFitMode("fit-height");
+    setZoomPercent(100);
+    requestAnimationFrame(() => {
+      const el = stageScrollRef.current;
+      if (!el) return;
+      el.scrollLeft = 0;
+      el.scrollTop = 0;
+    });
+  }, []);
+
   // Apply explicit control commands from Appearance drawer (cover offset, fit mode, zoom).
   useEffect(() => {
     if (!controlRequest || controlRequest.seq === lastHandledControlSeqRef.current) {
@@ -252,20 +455,48 @@ export function MangaReader({
     }
     lastHandledControlSeqRef.current = controlRequest.seq;
     if (controlRequest.kind === "coverOffset") {
-      setCoverOffset(controlRequest.value);
+      updateCoverOffset(controlRequest.value);
     } else if (controlRequest.kind === "fitMode") {
+      fitCatchHoldRef.current = null;
       setFitMode(controlRequest.value);
       setZoomPercent(100);
     } else if (controlRequest.kind === "zoomDelta") {
+      const base = getCurrentZoomPercent();
+      const delta = controlRequest.delta;
+      const fitHeightPct = getFitHeightZoomPercent();
+      if (
+        layout !== "webtoon" &&
+        fitMode !== "fit-height" &&
+        fitHeightPct !== null &&
+        ((delta < 0 &&
+          base > fitHeightPct &&
+          base + delta <= fitHeightPct + FIT_CATCH_TOLERANCE_PERCENT) ||
+          (delta > 0 &&
+            base < fitHeightPct &&
+            base + delta >= fitHeightPct - FIT_CATCH_TOLERANCE_PERCENT))
+      ) {
+        fitCatchHoldRef.current = null;
+        snapToDefaultFit();
+        return;
+      }
+      fitCatchHoldRef.current = null;
       setFitMode("custom");
-      setZoomPercent((prev) =>
-        Math.max(MIN_ZOOM_PERCENT, Math.min(MAX_ZOOM_PERCENT, prev + controlRequest.delta))
+      setZoomPercent(
+        Math.max(MIN_ZOOM_PERCENT, Math.min(MAX_ZOOM_PERCENT, base + delta))
       );
     } else if (controlRequest.kind === "zoomReset") {
-      setZoomPercent(100);
-      setFitMode("fit-screen");
+      fitCatchHoldRef.current = null;
+      snapToDefaultFit();
     }
-  }, [controlRequest]);
+  }, [
+    controlRequest,
+    fitMode,
+    getCurrentZoomPercent,
+    getFitHeightZoomPercent,
+    layout,
+    snapToDefaultFit,
+    updateCoverOffset,
+  ]);
 
   // Apply explicit direction changes from Appearance drawer (even on comics where default differs).
   useEffect(() => {
@@ -293,6 +524,23 @@ export function MangaReader({
   useEffect(() => {
     let cancelled = false;
     revokeAllCachedBlobs();
+    thumbCacheRef.current.clear();
+    if (thumbDebounceRef.current !== null) {
+      window.clearTimeout(thumbDebounceRef.current);
+      thumbDebounceRef.current = null;
+    }
+    setScrubThumbs({});
+    setScrubRawFraction(null);
+    setIsDraggingScrub(false);
+    setLoupePinned(false);
+    setLoupeHeld(false);
+    loupeLastImgSrcRef.current = "";
+    loupeLastImgDimsRef.current = { w: 0, h: 0 };
+    hideLoupeOverlay();
+    panRef.current = null;
+    fitCatchHoldRef.current = null;
+    setIsPanning(false);
+    setIsPannable(false);
     setManifest(null);
     setIpcImageUrls({});
     setIpcFallbackKeys({});
@@ -350,7 +598,7 @@ export function MangaReader({
         setManifest(loaded);
         setDirection(defaults.direction);
         setLayout(defaults.layout);
-        setCoverOffset(defaults.coverOffset);
+        setCoverOffset(loaded.coverOffset ?? defaults.coverOffset);
         setCurrentPageIndex(initialPage);
         setLoading(false);
       } catch (err) {
@@ -621,6 +869,8 @@ export function MangaReader({
     }
   }, [activeSlot, currentPageIndex, effectivePages.length, layout, manifest, onProgressChange]);
 
+  const effectiveZoomPercent = fitMode === "custom" ? zoomPercent : liveZoomPercent;
+
   // Emit page metadata updates for ReaderShell drawers (ToC, Book Info, Appearance).
   useEffect(() => {
     if (!manifest || !onPageMetaChange) return;
@@ -644,7 +894,7 @@ export function MangaReader({
       layout,
       coverOffset,
       fitMode,
-      zoomPercent,
+      zoomPercent: effectiveZoomPercent,
       toc: manifest.toc,
       prevVolumeBookId: manifest.prevVolumeBookId,
       prevVolumeTitle: manifest.prevVolumeTitle,
@@ -657,11 +907,11 @@ export function MangaReader({
     currentPageIndex,
     direction,
     effectivePages.length,
+    effectiveZoomPercent,
     fitMode,
     layout,
     manifest,
     onPageMetaChange,
-    zoomPercent,
   ]);
 
   // Webtoon viewport-center IntersectionObserver + scroll bounds tracking.
@@ -822,17 +1072,288 @@ export function MangaReader({
     }
   }, [currentSlotIndex, goToSlot, layout, manifest, onPrevVolume]);
 
-  const adjustZoom = useCallback((delta: number) => {
-    setFitMode("custom");
-    setZoomPercent((prev) =>
-      Math.max(MIN_ZOOM_PERCENT, Math.min(MAX_ZOOM_PERCENT, prev + delta))
-    );
-  }, []);
+  const adjustZoom = useCallback(
+    (delta: number) => {
+      const base = getCurrentZoomPercent();
+      const fitHeightPct = getFitHeightZoomPercent();
+      if (
+        layout !== "webtoon" &&
+        fitMode !== "fit-height" &&
+        fitHeightPct !== null &&
+        ((delta < 0 &&
+          base > fitHeightPct &&
+          base + delta <= fitHeightPct + FIT_CATCH_TOLERANCE_PERCENT) ||
+          (delta > 0 &&
+            base < fitHeightPct &&
+            base + delta >= fitHeightPct - FIT_CATCH_TOLERANCE_PERCENT))
+      ) {
+        fitCatchHoldRef.current = null;
+        snapToDefaultFit();
+        return;
+      }
+      fitCatchHoldRef.current = null;
+      setFitMode("custom");
+      setZoomPercent(
+        Math.max(MIN_ZOOM_PERCENT, Math.min(MAX_ZOOM_PERCENT, base + delta))
+      );
+    },
+    [fitMode, getCurrentZoomPercent, getFitHeightZoomPercent, layout, snapToDefaultFit]
+  );
 
   const resetZoom = useCallback(() => {
-    setZoomPercent(100);
-    setFitMode("fit-screen");
-  }, []);
+    fitCatchHoldRef.current = null;
+    snapToDefaultFit();
+  }, [snapToDefaultFit]);
+
+  const refNaturalHeight = useMemo(() => {
+    const pages = activeSlot?.visualPages ?? [];
+    let maxH = 0;
+    for (const p of pages) {
+      if (p.height && p.height > maxH) {
+        maxH = p.height;
+      }
+    }
+    return maxH > 0 ? maxH : 1400;
+  }, [activeSlot]);
+  refNaturalHeightRef.current = refNaturalHeight;
+
+  const refWebtoonNaturalWidth = useMemo(() => {
+    const active = effectivePages[currentPageIndex];
+    if (active?.width && active.width > 0) return active.width;
+    const firstWithWidth = effectivePages.find((p) => p.width && p.width > 0);
+    return firstWithWidth?.width ?? 920;
+  }, [currentPageIndex, effectivePages]);
+
+  const measureLiveZoomPercent = useCallback(() => {
+    let pct: number | null = null;
+    if (layout === "webtoon") {
+      const activeEl = webtoonRefs.current.get(currentPageIndex);
+      const img =
+        (activeEl?.querySelector("img.manga-webtoon-img") as HTMLImageElement | null) ??
+        (stageScrollRef.current?.querySelector(
+          "img.manga-webtoon-img"
+        ) as HTMLImageElement | null);
+      if (img && img.naturalWidth > 0) {
+        const w = img.getBoundingClientRect().width;
+        if (w > 0) pct = Math.round((w / img.naturalWidth) * 100);
+      }
+    } else {
+      const img = spreadFrameRef.current?.querySelector(
+        "img.manga-page-img"
+      ) as HTMLImageElement | null;
+      if (img && img.naturalHeight > 0) {
+        const h = img.getBoundingClientRect().height;
+        if (h > 0) pct = Math.round((h / img.naturalHeight) * 100);
+      }
+    }
+
+    if (pct !== null && Number.isFinite(pct) && pct > 0) {
+      const clamped = Math.max(MIN_ZOOM_PERCENT, Math.min(MAX_ZOOM_PERCENT, pct));
+      setLiveZoomPercent((prev) => (prev === clamped ? prev : clamped));
+    }
+  }, [currentPageIndex, layout]);
+
+  const updatePannable = useCallback(() => {
+    const stage = stageScrollRef.current;
+    if (!stage || layout === "webtoon") {
+      setIsPannable(false);
+      return;
+    }
+    const scrollable =
+      stage.scrollWidth > stage.clientWidth + 2 ||
+      stage.scrollHeight > stage.clientHeight + 2;
+    setIsPannable(scrollable);
+  }, [layout]);
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      updatePannable();
+      measureLiveZoomPercent();
+    });
+    const stage = stageScrollRef.current;
+    let observer: ResizeObserver | null = null;
+    if (stage && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => {
+        updatePannable();
+        measureLiveZoomPercent();
+      });
+      observer.observe(stage);
+    }
+    window.addEventListener("resize", updatePannable);
+    window.addEventListener("resize", measureLiveZoomPercent);
+    return () => {
+      cancelAnimationFrame(raf);
+      observer?.disconnect();
+      window.removeEventListener("resize", updatePannable);
+      window.removeEventListener("resize", measureLiveZoomPercent);
+    };
+  }, [
+    activeSlot,
+    currentPageIndex,
+    fitMode,
+    layout,
+    loading,
+    measureLiveZoomPercent,
+    measuredDims,
+    updatePannable,
+    zoomPercent,
+  ]);
+
+  // Refresh loupe image position when loupe turns on or off.
+  useEffect(() => {
+    if (!loupeActive) {
+      hideLoupeOverlay();
+      return;
+    }
+    loupeLastImgSrcRef.current = "";
+    loupeLastImgDimsRef.current = { w: 0, h: 0 };
+    const last = lastPointerClientRef.current;
+    if (last) {
+      scheduleLoupeFrame(last.x, last.y, findPageImgAt(last.x, last.y, null));
+    }
+    return () => {
+      hideLoupeOverlay();
+    };
+  }, [findPageImgAt, hideLoupeOverlay, loupeActive, scheduleLoupeFrame]);
+
+  // Plain wheel zoom in paged modes (Ctrl+Wheel in webtoon) & wheel loupe magnification.
+  useEffect(() => {
+    const stage = stageScrollRef.current;
+    if (!stage) return;
+
+    const onWheel = (e: WheelEvent) => {
+      if (loupeActive) {
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? LOUPE_ZOOM_STEP : -LOUPE_ZOOM_STEP;
+        lastPointerClientRef.current = { x: e.clientX, y: e.clientY };
+        loupeZoomRef.current = Math.max(
+          LOUPE_MIN_ZOOM,
+          Math.min(
+            LOUPE_MAX_ZOOM,
+            Math.round((loupeZoomRef.current + delta) * 100) / 100
+          )
+        );
+        scheduleLoupeFrame(
+          e.clientX,
+          e.clientY,
+          findPageImgAt(e.clientX, e.clientY, e.target)
+        );
+        return;
+      }
+
+      if (e.deltaY === 0) return;
+
+      const isCtrlZoom = e.ctrlKey || e.metaKey;
+      const shouldZoomPaged = layout !== "webtoon" && (!e.shiftKey || isCtrlZoom);
+      if (!shouldZoomPaged && !isCtrlZoom) return;
+
+      e.preventDefault();
+
+      const dir: -1 | 1 = e.deltaY < 0 ? 1 : -1;
+
+      if (layout !== "webtoon" && fitMode === "fit-height") {
+        const hold = fitCatchHoldRef.current;
+        if (hold && Date.now() < hold.until && hold.direction === dir) {
+          return;
+        }
+        fitCatchHoldRef.current = null;
+      }
+
+      const basePct = getCurrentZoomPercent();
+      const deltaPct = dir * WHEEL_ZOOM_STEP_PERCENT;
+      const rawNext = basePct + deltaPct;
+
+      if (layout !== "webtoon" && fitMode !== "fit-height") {
+        const fitHeightPct = getFitHeightZoomPercent();
+        if (
+          fitHeightPct !== null &&
+          ((dir < 0 &&
+            basePct > fitHeightPct &&
+            rawNext <= fitHeightPct + FIT_CATCH_TOLERANCE_PERCENT) ||
+            (dir > 0 &&
+              basePct < fitHeightPct &&
+              rawNext >= fitHeightPct - FIT_CATCH_TOLERANCE_PERCENT))
+        ) {
+          fitCatchHoldRef.current = {
+            until: Date.now() + WHEEL_FIT_CATCH_HOLD_MS,
+            direction: dir,
+          };
+          snapToDefaultFit();
+          return;
+        }
+      }
+
+      fitCatchHoldRef.current = null;
+      const nextZoom = Math.max(
+        MIN_ZOOM_PERCENT,
+        Math.min(MAX_ZOOM_PERCENT, rawNext)
+      );
+      if (fitMode === "custom" && nextZoom === zoomPercent) return;
+
+      const frame = layout !== "webtoon" ? spreadFrameRef.current : null;
+      const anchorClientX = e.clientX;
+      const anchorClientY = e.clientY;
+      let frameRelX = 0.5;
+      let frameRelY = 0.5;
+      let useFrameAnchor = false;
+
+      if (frame) {
+        const frameRect = frame.getBoundingClientRect();
+        if (frameRect.width > 0 && frameRect.height > 0) {
+          frameRelX = (anchorClientX - frameRect.left) / frameRect.width;
+          frameRelY = (anchorClientY - frameRect.top) / frameRect.height;
+          useFrameAnchor = true;
+        }
+      }
+
+      const stageRect = stage.getBoundingClientRect();
+      const cursorX = anchorClientX - stageRect.left;
+      const cursorY = anchorClientY - stageRect.top;
+      const fracX =
+        stage.scrollWidth > 0 ? (stage.scrollLeft + cursorX) / stage.scrollWidth : 0.5;
+      const fracY =
+        stage.scrollHeight > 0 ? (stage.scrollTop + cursorY) / stage.scrollHeight : 0.5;
+
+      setFitMode("custom");
+      setZoomPercent(nextZoom);
+
+      requestAnimationFrame(() => {
+        const el = stageScrollRef.current;
+        if (!el) return;
+        const nextFrame = layout !== "webtoon" ? spreadFrameRef.current : null;
+        if (useFrameAnchor && nextFrame) {
+          const nextRect = nextFrame.getBoundingClientRect();
+          if (nextRect.width > 0 && nextRect.height > 0) {
+            const targetClientX = nextRect.left + frameRelX * nextRect.width;
+            const targetClientY = nextRect.top + frameRelY * nextRect.height;
+            el.scrollLeft += targetClientX - anchorClientX;
+            el.scrollTop += targetClientY - anchorClientY;
+            updatePannable();
+            return;
+          }
+        }
+        el.scrollLeft = Math.max(0, fracX * el.scrollWidth - cursorX);
+        el.scrollTop = Math.max(0, fracY * el.scrollHeight - cursorY);
+        updatePannable();
+      });
+    };
+
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      stage.removeEventListener("wheel", onWheel);
+    };
+  }, [
+    findPageImgAt,
+    fitMode,
+    getCurrentZoomPercent,
+    getFitHeightZoomPercent,
+    layout,
+    loupeActive,
+    scheduleLoupeFrame,
+    snapToDefaultFit,
+    updatePannable,
+    zoomPercent,
+  ]);
 
   // Keyboard & mouse navigation respecting user shortcuts, RTL vs LTR, and Spacebar paging.
   useEffect(() => {
@@ -982,7 +1503,44 @@ export function MangaReader({
       } else if (event.key === "0") {
         event.preventDefault();
         resetZoom();
+      } else if (
+        (event.key === "o" || event.key === "O") &&
+        layout === "spread"
+      ) {
+        event.preventDefault();
+        updateCoverOffset(!coverOffset);
+      } else if (
+        (event.key === "l" || event.key === "L") &&
+        !event.repeat
+      ) {
+        event.preventDefault();
+        loupeKeyDownAtRef.current = Date.now();
+        setLoupeHeld(true);
       }
+    };
+
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === "l" || event.key === "L") {
+        const downAt = loupeKeyDownAtRef.current;
+        loupeKeyDownAtRef.current = null;
+        setLoupeHeld(false);
+        if (downAt !== null && Date.now() - downAt < LOUPE_TAP_THRESHOLD_MS) {
+          setLoupePinned((prev) => !prev);
+        }
+      }
+    };
+
+    const onWindowBlur = () => {
+      loupeKeyDownAtRef.current = null;
+      setLoupeHeld(false);
+      hideLoupeOverlay();
+    };
+
+    const onEscapeCapture = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !loupePinned) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setLoupePinned(false);
     };
 
     const onMouseDown = (event: globalThis.MouseEvent) => {
@@ -1000,27 +1558,41 @@ export function MangaReader({
       }
     };
 
+    window.addEventListener("keydown", onEscapeCapture, true);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onWindowBlur);
     window.addEventListener("mousedown", onMouseDown);
     return () => {
+      window.removeEventListener("keydown", onEscapeCapture, true);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("mousedown", onMouseDown);
     };
   }, [
     adjustZoom,
+    coverOffset,
     direction,
     effectivePages.length,
     goNext,
     goPrev,
+    hideLoupeOverlay,
     layout,
+    loupePinned,
     resetZoom,
     settings.shortcuts,
+    updateCoverOffset,
   ]);
 
   // Click-zone navigation for Spread / Single modes (Left 30% / Right 30%).
   const handleStageClick = useCallback(
     (event: MouseEvent<HTMLDivElement>) => {
-      if (layout === "webtoon") return;
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        return;
+      }
+      if (layout === "webtoon" || loupeActive) return;
 
       const targetEl = event.target as HTMLElement | null;
       if (targetEl?.closest("button, input, a")) {
@@ -1053,7 +1625,157 @@ export function MangaReader({
         }
       }
     },
-    [direction, goNext, goPrev, layout]
+    [direction, goNext, goPrev, layout, loupeActive]
+  );
+
+  const handleStageDoubleClick = useCallback(
+    (event: MouseEvent<HTMLDivElement>) => {
+      if (layout === "webtoon" || loupeActive) return;
+      const targetEl = event.target as HTMLElement | null;
+      if (targetEl?.closest("button, input, a")) return;
+
+      const stage = event.currentTarget;
+      const rect = stage.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      if (
+        event.clientX >= rect.left + stage.clientWidth ||
+        event.clientY >= rect.top + stage.clientHeight
+      ) {
+        return;
+      }
+
+      const relativeX = (event.clientX - rect.left) / rect.width;
+      if (fitMode !== "custom" && (relativeX <= 0.3 || relativeX >= 0.7)) {
+        return;
+      }
+
+      if (fitMode === "custom") {
+        resetZoom();
+        return;
+      }
+
+      const frame = spreadFrameRef.current;
+      const anchorClientX = event.clientX;
+      const anchorClientY = event.clientY;
+      let frameRelX = 0.5;
+      let frameRelY = 0.5;
+      let useFrameAnchor = false;
+      if (frame) {
+        const frameRect = frame.getBoundingClientRect();
+        if (frameRect.width > 0 && frameRect.height > 0) {
+          frameRelX = (anchorClientX - frameRect.left) / frameRect.width;
+          frameRelY = (anchorClientY - frameRect.top) / frameRect.height;
+          useFrameAnchor = true;
+        }
+      }
+
+      const nextZoom = Math.min(
+        MAX_ZOOM_PERCENT,
+        Math.round(getCurrentZoomPercent() * 1.75)
+      );
+      setFitMode("custom");
+      setZoomPercent(nextZoom);
+      requestAnimationFrame(() => {
+        const el = stageScrollRef.current;
+        if (!el) return;
+        const nextFrame = spreadFrameRef.current;
+        if (useFrameAnchor && nextFrame) {
+          const nextRect = nextFrame.getBoundingClientRect();
+          if (nextRect.width > 0 && nextRect.height > 0) {
+            el.scrollLeft += nextRect.left + frameRelX * nextRect.width - anchorClientX;
+            el.scrollTop += nextRect.top + frameRelY * nextRect.height - anchorClientY;
+            updatePannable();
+            return;
+          }
+        }
+        updatePannable();
+      });
+    },
+    [fitMode, getCurrentZoomPercent, layout, loupeActive, resetZoom, updatePannable]
+  );
+
+  const handleStagePointerDown = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      lastPointerClientRef.current = { x: event.clientX, y: event.clientY };
+      if (event.button !== 0 || layout === "webtoon" || loupeActive) return;
+      const targetEl = event.target as HTMLElement | null;
+      if (targetEl?.closest("button, input, a")) return;
+
+      const stage = event.currentTarget;
+      const rect = stage.getBoundingClientRect();
+      if (
+        event.clientX >= rect.left + stage.clientWidth ||
+        event.clientY >= rect.top + stage.clientHeight
+      ) {
+        return;
+      }
+      if (
+        stage.scrollWidth <= stage.clientWidth + 2 &&
+        stage.scrollHeight <= stage.clientHeight + 2
+      ) {
+        return;
+      }
+
+      panRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        startScrollLeft: stage.scrollLeft,
+        startScrollTop: stage.scrollTop,
+        moved: false,
+      };
+    },
+    [layout, loupeActive]
+  );
+
+  const handleStagePointerMove = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      lastPointerClientRef.current = { x: event.clientX, y: event.clientY };
+      if (loupeActive) {
+        scheduleLoupeFrame(
+          event.clientX,
+          event.clientY,
+          findPageImgAt(event.clientX, event.clientY, event.target)
+        );
+      }
+
+      const pan = panRef.current;
+      if (!pan || pan.pointerId !== event.pointerId) return;
+      const dx = event.clientX - pan.startX;
+      const dy = event.clientY - pan.startY;
+      if (!pan.moved && Math.hypot(dx, dy) > 4) {
+        pan.moved = true;
+        setIsPanning(true);
+        try {
+          event.currentTarget.setPointerCapture(event.pointerId);
+        } catch {
+          // Ignore capture errors on synthetic events.
+        }
+      }
+      if (pan.moved) {
+        event.currentTarget.scrollLeft = pan.startScrollLeft - dx;
+        event.currentTarget.scrollTop = pan.startScrollTop - dy;
+      }
+    },
+    [findPageImgAt, loupeActive, scheduleLoupeFrame]
+  );
+
+  const handleStagePointerUp = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      const pan = panRef.current;
+      if (!pan || pan.pointerId !== event.pointerId) return;
+      panRef.current = null;
+      if (pan.moved) {
+        suppressNextClickRef.current = true;
+        setIsPanning(false);
+        try {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        } catch {
+          // Pointer capture may already be released.
+        }
+      }
+    },
+    []
   );
 
   const handleImageLoad = useCallback(
@@ -1081,8 +1803,12 @@ export function MangaReader({
           };
         });
       }
+      requestAnimationFrame(() => {
+        updatePannable();
+        measureLiveZoomPercent();
+      });
     },
-    []
+    [measureLiveZoomPercent, updatePannable]
   );
 
   const handleImageError = useCallback(
@@ -1119,15 +1845,24 @@ export function MangaReader({
     onUpdateSettings?.({ mangaDirection: next });
   }, [direction, onUpdateSettings]);
 
-  const zoomFrameStyle: CSSProperties = useMemo(() => {
-    if (fitMode === "custom") {
+  const customPagedImageStyle: CSSProperties | undefined = useMemo(() => {
+    if (fitMode !== "custom" || layout === "webtoon") {
+      return undefined;
+    }
+    return {
+      height: `${Math.max(80, Math.round(refNaturalHeight * (zoomPercent / 100)))}px`,
+    };
+  }, [fitMode, layout, refNaturalHeight, zoomPercent]);
+
+  const webtoonZoomStyle: CSSProperties = useMemo(() => {
+    if (fitMode === "custom" && layout === "webtoon") {
       return {
-        width: `${zoomPercent}%`,
+        width: `${Math.max(120, Math.round(refWebtoonNaturalWidth * (zoomPercent / 100)))}px`,
         maxWidth: "none",
       };
     }
     return {};
-  }, [fitMode, zoomPercent]);
+  }, [fitMode, layout, refWebtoonNaturalWidth, zoomPercent]);
 
   const isRtlScrub = layout !== "webtoon" && direction === "rtl";
   const canScrub =
@@ -1188,10 +1923,12 @@ export function MangaReader({
           Math.round(logicalFrac * Math.max(0, effectivePages.length - 1))
         )
       );
+      const targetItem = effectivePages[targetPage];
       return {
         label: `Page ${targetPage + 1} / ${effectivePages.length}`,
         percent: computeProgressPercent(targetPage, effectivePages.length),
         badge: null as string | null,
+        previewPages: targetItem ? [targetItem] : ([] as MangaPageItem[]),
       };
     }
 
@@ -1211,8 +1948,68 @@ export function MangaReader({
       label: formatSpreadLabel(slot, effectivePages.length),
       percent: computeProgressPercent(endPageIdx, effectivePages.length),
       badge,
+      previewPages: slot ? slot.visualPages : ([] as MangaPageItem[]),
     };
-  }, [canScrub, effectivePages.length, isRtlScrub, layout, scrubRawFraction, slots]);
+  }, [canScrub, effectivePages, isRtlScrub, layout, scrubRawFraction, slots]);
+
+  // Debounced thumbnail fetch for the hovered scrubber preview page(s).
+  useEffect(() => {
+    if (thumbDebounceRef.current !== null) {
+      window.clearTimeout(thumbDebounceRef.current);
+      thumbDebounceRef.current = null;
+    }
+    if (!scrubPreview || !manifest || !isTauriRuntime()) {
+      return;
+    }
+    const bookId = manifest.bookId;
+    const missing = scrubPreview.previewPages.filter((page) => {
+      const key = `${bookId}:${page.resourcePath}`;
+      return !thumbCacheRef.current.has(key);
+    });
+    if (missing.length === 0) {
+      return;
+    }
+
+    let cancelled = false;
+    thumbDebounceRef.current = window.setTimeout(() => {
+      thumbDebounceRef.current = null;
+      for (const page of missing) {
+        const key = `${bookId}:${page.resourcePath}`;
+        readMangaPageThumbnail(bookId, page.resourcePath, 180)
+          .then((dataUrl) => {
+            if (cancelled || activeBookIdRef.current !== bookId) return;
+            const cache = thumbCacheRef.current;
+            let evictedKey: string | null = null;
+            if (!cache.has(key) && cache.size >= THUMB_CACHE_LIMIT) {
+              const oldest = cache.keys().next().value as string | undefined;
+              if (oldest) {
+                cache.delete(oldest);
+                evictedKey = oldest;
+              }
+            }
+            cache.set(key, dataUrl);
+            setScrubThumbs((prev) => {
+              const next = { ...prev, [key]: dataUrl };
+              if (evictedKey && evictedKey !== key) {
+                delete next[evictedKey];
+              }
+              return next;
+            });
+          })
+          .catch(() => {
+            // Leave placeholder quietly if a single thumbnail fails.
+          });
+      }
+    }, 40);
+
+    return () => {
+      cancelled = true;
+      if (thumbDebounceRef.current !== null) {
+        window.clearTimeout(thumbDebounceRef.current);
+        thumbDebounceRef.current = null;
+      }
+    };
+  }, [manifest, scrubPreview]);
 
   const activeEndPage =
     layout === "webtoon"
@@ -1442,12 +2239,12 @@ export function MangaReader({
               className={`manga-tool-btn manga-tool-standalone ${
                 coverOffset ? "is-active" : ""
               }`}
-              onClick={() => setCoverOffset((prev) => !prev)}
-              title="Render cover page solo so interior spreads align properly"
+              onClick={() => updateCoverOffset(!coverOffset)}
+              title="Shift two-page spread pairing by 1 page (O)"
               aria-pressed={coverOffset}
             >
               <BookOpen size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>Cover Offset</span>
+              <span>Shift Spread</span>
             </button>
           )}
         </div>
@@ -1502,7 +2299,7 @@ export function MangaReader({
               type="button"
               className="manga-tool-btn manga-tool-icon"
               onClick={() => adjustZoom(-ZOOM_STEP_PERCENT)}
-              disabled={fitMode === "custom" && zoomPercent <= MIN_ZOOM_PERCENT}
+              disabled={effectiveZoomPercent <= MIN_ZOOM_PERCENT}
               title="Zoom Out (-)"
               aria-label="Zoom out"
             >
@@ -1514,21 +2311,35 @@ export function MangaReader({
                 fitMode === "custom" ? "is-active" : ""
               }`}
               onClick={resetZoom}
-              title="Reset zoom and fit (0)"
+              title="Current zoom — click or press 0 to fit height"
             >
-              {fitMode === "custom" ? `${zoomPercent}%` : "100%"}
+              {effectiveZoomPercent}%
             </button>
             <button
               type="button"
               className="manga-tool-btn manga-tool-icon"
               onClick={() => adjustZoom(ZOOM_STEP_PERCENT)}
-              disabled={fitMode === "custom" && zoomPercent >= MAX_ZOOM_PERCENT}
+              disabled={effectiveZoomPercent >= MAX_ZOOM_PERCENT}
               title="Zoom In (+)"
               aria-label="Zoom in"
             >
               <ZoomIn size={14} strokeWidth={1.75} aria-hidden="true" />
             </button>
           </div>
+
+          <button
+            type="button"
+            className={`manga-tool-btn manga-tool-standalone ${
+              loupeActive ? "is-active" : ""
+            }`}
+            onClick={() => setLoupePinned((prev) => !prev)}
+            title="Magnifying Loupe (L to hold or tap; scroll to resize magnification)"
+            aria-pressed={loupePinned}
+            aria-label="Toggle magnifying loupe"
+          >
+            <Search size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span className="manga-hide-sm">Loupe</span>
+          </button>
         </div>
       </header>
 
@@ -1635,8 +2446,18 @@ export function MangaReader({
           ref={stageScrollRef}
           className={`manga-viewport olive-scroll is-${fitMode} ${
             layout === "webtoon" ? "is-webtoon" : "is-paged"
-          }`}
+          } ${isPannable && !loupeActive ? "is-pannable" : ""} ${
+            isPanning ? "is-panning" : ""
+          } ${loupeActive ? "is-loupe" : ""}`}
           onClick={handleStageClick}
+          onDoubleClick={handleStageDoubleClick}
+          onPointerDown={handleStagePointerDown}
+          onPointerMove={handleStagePointerMove}
+          onPointerUp={handleStagePointerUp}
+          onPointerCancel={handleStagePointerUp}
+          onPointerLeave={() => {
+            if (loupeActive) hideLoupeOverlay();
+          }}
         >
           {loading && (
             <div className="manga-state-card" role="status">
@@ -1671,10 +2492,10 @@ export function MangaReader({
           {!loading && !errorMessage && layout !== "webtoon" && activeSlot && (
             <div className="manga-paged-canvas">
               <div
+                ref={spreadFrameRef}
                 className={`manga-spread-frame ${
                   activeSlot.isSolo ? "is-solo" : "is-paired"
                 } ${activeSlot.isWideSplash ? "is-wide" : ""}`}
-                style={zoomFrameStyle}
               >
                 {activeSlot.visualPages.map((page, slotPos) => {
                   const cacheKey = `${manifest?.bookId ?? book.id}:${page.resourcePath}`;
@@ -1701,6 +2522,7 @@ export function MangaReader({
                           src={src}
                           alt={`${manifest?.title ?? book.title} — Page ${page.index + 1}`}
                           className="manga-page-img"
+                          style={customPagedImageStyle}
                           data-manga-book-id={manifest?.bookId ?? book.id}
                           data-manga-resource-path={page.resourcePath}
                           data-manga-page-number={page.index + 1}
@@ -1726,7 +2548,7 @@ export function MangaReader({
 
           {/* Webtoon / Long-Strip Continuous Vertical Viewport */}
           {!loading && !errorMessage && layout === "webtoon" && effectivePages.length > 0 && (
-            <div className="manga-webtoon-column" style={zoomFrameStyle}>
+            <div className="manga-webtoon-column" style={webtoonZoomStyle}>
               {manifest?.prevVolumeBookId != null && onPrevVolume && (
                 <div className="manga-prev-volume-card">
                   <div>
@@ -1887,14 +2709,40 @@ export function MangaReader({
           <div
             className="manga-scrub-tooltip"
             style={{
-              left: `clamp(96px, ${scrubRawFraction * 100}%, calc(100% - 96px))`,
+              left:
+                scrubPreview.previewPages.length > 1
+                  ? `clamp(150px, ${scrubRawFraction * 100}%, calc(100% - 150px))`
+                  : `clamp(100px, ${scrubRawFraction * 100}%, calc(100% - 100px))`,
             }}
           >
-            <span className="manga-scrub-page">{scrubPreview.label}</span>
-            <span className="manga-scrub-meta">
-              {Math.round(scrubPreview.percent)}%
-              {scrubPreview.badge ? ` · ${scrubPreview.badge}` : ""}
-            </span>
+            {scrubPreview.previewPages.length > 0 && manifest && (
+              <div className="manga-scrub-thumbs">
+                {scrubPreview.previewPages.map((pg) => {
+                  const key = `${manifest.bookId}:${pg.resourcePath}`;
+                  const thumbUrl = scrubThumbs[key] ?? thumbCacheRef.current.get(key);
+                  return thumbUrl ? (
+                    <img
+                      key={key}
+                      src={thumbUrl}
+                      alt={`Preview page ${pg.index + 1}`}
+                      className="manga-scrub-thumb-img"
+                      draggable={false}
+                    />
+                  ) : (
+                    <div key={key} className="manga-scrub-thumb-placeholder">
+                      P{pg.index + 1}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            <div className="manga-scrub-caption">
+              <span className="manga-scrub-page">{scrubPreview.label}</span>
+              <span className="manga-scrub-meta">
+                {Math.round(scrubPreview.percent)}%
+                {scrubPreview.badge ? ` · ${scrubPreview.badge}` : ""}
+              </span>
+            </div>
           </div>
         )}
         <div className="manga-progress-track">
@@ -1919,6 +2767,20 @@ export function MangaReader({
           )}
         </div>
       </div>
+
+      {loupeActive && (
+        <div ref={loupeElRef} className="manga-loupe" aria-hidden="true">
+          <img
+            ref={loupeImgRef}
+            className="manga-loupe-img"
+            alt=""
+            draggable={false}
+          />
+          <span ref={loupeBadgeRef} className="manga-loupe-badge">
+            {loupeZoomRef.current.toFixed(2).replace(/\.?0+$/, "")}x
+          </span>
+        </div>
+      )}
     </div>
   );
 }

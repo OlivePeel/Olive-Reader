@@ -1,6 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   DEFAULT_SETTINGS,
+  type AniListAccountStatusDto,
+  type AniListMediaSearchItem,
+  type AniListRemoteStatus,
+  type AniListSeriesLinkDto,
+  type AniListSyncResultDto,
+  type AniListSyncUnit,
   type AppSettings,
   type BatchCopyResult,
   type BatchLinkResult,
@@ -31,6 +37,8 @@ import {
   type SuwayomiMangaDetails,
   type SuwayomiRuntimeStatus,
   type SuwayomiSearchResult,
+  type SuwayomiSeriesLinkDto,
+  type SuwayomiSeriesUpdateDto,
   type SuwayomiServerInfo,
   type SuwayomiSourceDto,
 } from "../types/olive";
@@ -572,6 +580,7 @@ export async function suwayomiDownloadChapters(params: {
 
 export async function suwayomiEnqueueDownloads(params: {
   mangaId: number;
+  sourceId?: string | null;
   seriesTitle: string;
   author?: string | null;
   description?: string | null;
@@ -585,6 +594,7 @@ export async function suwayomiEnqueueDownloads(params: {
   }
   return invoke<SuwayomiDownloadQueueSnapshot>("suwayomi_enqueue_downloads", {
     mangaId: params.mangaId,
+    sourceId: params.sourceId ?? null,
     seriesTitle: params.seriesTitle,
     author: params.author ?? null,
     description: params.description ?? null,
@@ -639,6 +649,240 @@ export async function suwayomiClearFinishedDownloads(): Promise<SuwayomiDownload
     );
   }
   return invoke<SuwayomiDownloadQueueSnapshot>("suwayomi_clear_finished_downloads");
+}
+
+export async function suwayomiGetSeriesLink(
+  seriesId: number
+): Promise<SuwayomiSeriesLinkDto | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<SuwayomiSeriesLinkDto | null>("suwayomi_get_series_link", {
+    seriesId,
+  });
+}
+
+export async function suwayomiListLinkedSeries(): Promise<SuwayomiSeriesLinkDto[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<SuwayomiSeriesLinkDto[]>("suwayomi_list_linked_series");
+}
+
+export async function suwayomiLinkSeries(params: {
+  seriesId: number;
+  mangaId: number;
+  sourceId: string;
+  mangaTitle: string;
+}): Promise<SuwayomiSeriesLinkDto> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiSeriesLinkDto>("suwayomi_link_series", {
+    seriesId: params.seriesId,
+    mangaId: params.mangaId,
+    sourceId: params.sourceId,
+    mangaTitle: params.mangaTitle,
+  });
+}
+
+export async function suwayomiUnlinkSeries(seriesId: number): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke("suwayomi_unlink_series", { seriesId });
+}
+
+export async function suwayomiCheckSeriesUpdates(
+  seriesId: number
+): Promise<SuwayomiSeriesUpdateDto> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiSeriesUpdateDto>("suwayomi_check_series_updates", {
+    seriesId,
+  });
+}
+
+export async function suwayomiCheckAllUpdates(): Promise<SuwayomiSeriesUpdateDto[]> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Suwayomi integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<SuwayomiSeriesUpdateDto[]>("suwayomi_check_all_updates");
+}
+
+export async function anilistGetStatus(): Promise<AniListAccountStatusDto> {
+  if (!isTauriRuntime()) {
+    return {
+      connected: false,
+      clientId: "",
+      viewerId: null,
+      viewerName: null,
+      viewerUrl: null,
+      autoSyncEnabled: true,
+    };
+  }
+  return invoke<AniListAccountStatusDto>("anilist_get_status");
+}
+
+export async function anilistBeginOAuthLogin(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("AniList sign-in requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<string>("anilist_begin_oauth_login");
+}
+
+export async function anilistConnect(params: {
+  accessToken: string;
+  clientId?: string | null;
+}): Promise<AniListAccountStatusDto> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("AniList integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<AniListAccountStatusDto>("anilist_connect", {
+    accessToken: params.accessToken,
+    clientId: params.clientId ?? null,
+  });
+}
+
+export async function anilistDisconnect(): Promise<AniListAccountStatusDto> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("AniList integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<AniListAccountStatusDto>("anilist_disconnect");
+}
+
+export async function anilistSetGlobalAutoSync(
+  enabled: boolean
+): Promise<AniListAccountStatusDto> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("AniList integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<AniListAccountStatusDto>("anilist_set_global_auto_sync", {
+    enabled,
+  });
+}
+
+export async function anilistSearchMedia(
+  query: string
+): Promise<AniListMediaSearchItem[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<AniListMediaSearchItem[]>("anilist_search_media", { query });
+}
+
+export async function anilistGetSeriesLink(
+  seriesId: number
+): Promise<AniListSeriesLinkDto | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<AniListSeriesLinkDto | null>("anilist_get_series_link", {
+    seriesId,
+  });
+}
+
+export async function anilistGetBookSeriesLink(
+  bookId: number
+): Promise<AniListSeriesLinkDto | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<AniListSeriesLinkDto | null>("anilist_get_book_series_link", {
+    bookId,
+  });
+}
+
+export async function anilistListLinkedSeries(): Promise<AniListSeriesLinkDto[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<AniListSeriesLinkDto[]>("anilist_list_linked_series");
+}
+
+export async function anilistLinkSeries(params: {
+  seriesId: number;
+  anilistMediaId: number;
+  mediaTitle: string;
+  mediaFormat: string;
+  totalChapters?: number | null;
+  totalVolumes?: number | null;
+  syncUnit?: AniListSyncUnit | null;
+  autoSync: boolean;
+  remoteStatus?: AniListRemoteStatus | null;
+  initialSyncedProgress?: number | null;
+}): Promise<AniListSeriesLinkDto> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("AniList integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<AniListSeriesLinkDto>("anilist_link_series", {
+    seriesId: params.seriesId,
+    anilistMediaId: params.anilistMediaId,
+    mediaTitle: params.mediaTitle,
+    mediaFormat: params.mediaFormat,
+    totalChapters: params.totalChapters ?? null,
+    totalVolumes: params.totalVolumes ?? null,
+    syncUnit: params.syncUnit ?? null,
+    autoSync: params.autoSync,
+    remoteStatus: params.remoteStatus ?? null,
+    initialSyncedProgress: params.initialSyncedProgress ?? null,
+  });
+}
+
+export async function anilistUpdateSeriesLink(params: {
+  seriesId: number;
+  autoSync?: boolean | null;
+  syncUnit?: AniListSyncUnit | null;
+  remoteStatus?: AniListRemoteStatus | null;
+}): Promise<AniListSeriesLinkDto> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("AniList integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<AniListSeriesLinkDto>("anilist_update_series_link", {
+    seriesId: params.seriesId,
+    autoSync: params.autoSync ?? null,
+    syncUnit: params.syncUnit ?? null,
+    remoteStatus: params.remoteStatus ?? null,
+  });
+}
+
+export async function anilistUnlinkSeries(seriesId: number): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke("anilist_unlink_series", { seriesId });
+}
+
+export async function anilistSyncSeriesNow(
+  seriesId: number
+): Promise<AniListSyncResultDto> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("AniList integration requires the Olive Reader desktop app.")
+    );
+  }
+  return invoke<AniListSyncResultDto>("anilist_sync_series_now", {
+    seriesId,
+  });
 }
 
 export async function suwayomiRuntimeStatus(): Promise<SuwayomiRuntimeStatus> {
@@ -1027,6 +1271,33 @@ export function matchesAnyMouseShortcut(
   combos: Array<string | undefined>
 ): boolean {
   return combos.some((combo) => matchesMouseShortcut(event, combo));
+}
+
+export async function setMangaCoverOffset(
+  bookId: number,
+  coverOffset: boolean
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke("set_manga_cover_offset", { bookId, coverOffset });
+}
+
+export async function readMangaPageThumbnail(
+  bookId: number,
+  entryPath: string,
+  maxHeight = 180
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(
+      new Error("Thumbnails require the Olive Reader desktop runtime.")
+    );
+  }
+  return invoke<string>("read_manga_page_thumbnail", {
+    bookId,
+    entryPath,
+    maxHeight,
+  });
 }
 
 export function isModalOverlayOpen(options?: {

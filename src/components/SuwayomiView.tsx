@@ -20,6 +20,8 @@ import {
   isTauriRuntime,
   suwayomiCancelAllQueuedDownloads,
   suwayomiCancelQueuedDownload,
+  suwayomiCheckAllUpdates,
+  suwayomiCheckSeriesUpdates,
   suwayomiClearFinishedDownloads,
   suwayomiEnqueueDownloads,
   suwayomiFetchThumbnail,
@@ -28,6 +30,7 @@ import {
   suwayomiGetMangaDetails,
   suwayomiInstallBundled,
   suwayomiListExtensions,
+  suwayomiListLinkedSeries,
   suwayomiListSources,
   suwayomiRuntimeStatus,
   suwayomiSearchManga,
@@ -35,6 +38,7 @@ import {
   suwayomiStartBundled,
   suwayomiTestConnection,
   suwayomiToggleExtension,
+  suwayomiUnlinkSeries,
 } from "../lib/ipc";
 import type {
   AppSettings,
@@ -47,6 +51,8 @@ import type {
   SuwayomiQueuedDownloadItem,
   SuwayomiRuntimeProgressEvent,
   SuwayomiRuntimeStatus,
+  SuwayomiSeriesLinkDto,
+  SuwayomiSeriesUpdateDto,
   SuwayomiServerInfo,
   SuwayomiSourceDto,
 } from "../types/olive";
@@ -202,8 +208,15 @@ export function SuwayomiView({
   onUpdateSettings,
   onBack,
 }: SuwayomiViewProps) {
-  const [activeTab, setActiveTab] = useState<"browse" | "downloads" | "extensions">("browse");
+  const [activeTab, setActiveTab] = useState<"browse" | "updates" | "downloads" | "extensions">("browse");
   const [showConfig, setShowConfig] = useState<boolean>(false);
+
+  // Updates tab state
+  const [linkedSeries, setLinkedSeries] = useState<SuwayomiSeriesLinkDto[]>([]);
+  const [updateResults, setUpdateResults] = useState<Record<number, SuwayomiSeriesUpdateDto>>({});
+  const [checkingAllUpdates, setCheckingAllUpdates] = useState<boolean>(false);
+  const [checkingSeriesId, setCheckingSeriesId] = useState<number | null>(null);
+  const [updatesNotice, setUpdatesNotice] = useState<string | null>(null);
 
   const [runtimeStatus, setRuntimeStatus] = useState<SuwayomiRuntimeStatus | null>(null);
   const [runtimeProgress, setRuntimeProgress] =
@@ -466,7 +479,152 @@ export function SuwayomiView({
     if (activeTab === "extensions" && serverInfo && !showConfig) {
       void loadExtensionData(false);
     }
+    if (activeTab === "updates") {
+      suwayomiListLinkedSeries()
+        .then((list) => setLinkedSeries(list))
+        .catch(() => {});
+    }
   }, [activeTab, serverInfo, showConfig, loadExtensionData]);
+
+  const totalNewUpdatesCount = useMemo(
+    () =>
+      Object.values(updateResults).reduce(
+        (sum, r) => sum + (r.error ? 0 : r.newChapters.length),
+        0
+      ),
+    [updateResults]
+  );
+
+  const handleCheckAllUpdates = async () => {
+    if (checkingAllUpdates) return;
+    setCheckingAllUpdates(true);
+    setErrorMessage(null);
+    setUpdatesNotice(null);
+    try {
+      const resultsList = await suwayomiCheckAllUpdates();
+      const map: Record<number, SuwayomiSeriesUpdateDto> = {};
+      const nextLinks: SuwayomiSeriesLinkDto[] = [];
+      let totalNew = 0;
+      for (const r of resultsList) {
+        map[r.link.seriesId] = r;
+        nextLinks.push(r.link);
+        if (!r.error) totalNew += r.newChapters.length;
+      }
+      setUpdateResults(map);
+      setLinkedSeries(nextLinks);
+      setUpdatesNotice(
+        totalNew > 0
+          ? `Found ${totalNew} new chapter${totalNew === 1 ? "" : "s"} across ${resultsList.length} linked series.`
+          : `All ${resultsList.length} linked series are up to date.`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingAllUpdates(false);
+    }
+  };
+
+  const handleCheckOneUpdate = async (seriesId: number) => {
+    setCheckingSeriesId(seriesId);
+    setErrorMessage(null);
+    setUpdatesNotice(null);
+    try {
+      const res = await suwayomiCheckSeriesUpdates(seriesId);
+      setUpdateResults((prev) => ({ ...prev, [seriesId]: res }));
+      setLinkedSeries((prev) =>
+        prev.map((l) => (l.seriesId === seriesId ? res.link : l))
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingSeriesId(null);
+    }
+  };
+
+  const handleEnqueueSeriesUpdate = async (dto: SuwayomiSeriesUpdateDto) => {
+    if (dto.newChapters.length === 0) return;
+    setErrorMessage(null);
+    try {
+      const snap = await suwayomiEnqueueDownloads({
+        mangaId: dto.link.suwayomiMangaId,
+        sourceId: dto.link.suwayomiSourceId,
+        seriesTitle: dto.link.seriesName,
+        author: dto.author,
+        description: dto.description,
+        targetCategoryFolder: dto.link.categoryFolder,
+        chapters: dto.newChapters.map((ch) => ({
+          chapterId: ch.id,
+          name: ch.name,
+          chapterNumber: ch.chapterNumber,
+        })),
+      });
+      if (queueSnapshot === undefined) setLocalQueue(snap);
+      setUpdateResults((prev) => ({
+        ...prev,
+        [dto.link.seriesId]: { ...dto, newChapters: [] },
+      }));
+      setUpdatesNotice(
+        `Queued ${dto.newChapters.length} new chapter${dto.newChapters.length === 1 ? "" : "s"} for ${dto.link.seriesName}.`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDownloadAllUpdates = async () => {
+    const withNew = Object.values(updateResults).filter(
+      (r) => !r.error && r.newChapters.length > 0
+    );
+    if (withNew.length === 0) return;
+    setErrorMessage(null);
+    let totalQueued = 0;
+    try {
+      let lastSnap: SuwayomiDownloadQueueSnapshot | null = null;
+      for (const dto of withNew) {
+        lastSnap = await suwayomiEnqueueDownloads({
+          mangaId: dto.link.suwayomiMangaId,
+          sourceId: dto.link.suwayomiSourceId,
+          seriesTitle: dto.link.seriesName,
+          author: dto.author,
+          description: dto.description,
+          targetCategoryFolder: dto.link.categoryFolder,
+          chapters: dto.newChapters.map((ch) => ({
+            chapterId: ch.id,
+            name: ch.name,
+            chapterNumber: ch.chapterNumber,
+          })),
+        });
+        totalQueued += dto.newChapters.length;
+      }
+      if (lastSnap && queueSnapshot === undefined) setLocalQueue(lastSnap);
+      setUpdateResults((prev) => {
+        const next = { ...prev };
+        for (const dto of withNew) {
+          next[dto.link.seriesId] = { ...dto, newChapters: [] };
+        }
+        return next;
+      });
+      setUpdatesNotice(
+        `Queued ${totalQueued} new chapter${totalQueued === 1 ? "" : "s"} across ${withNew.length} series.`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleUnlinkSeries = async (seriesId: number) => {
+    try {
+      await suwayomiUnlinkSeries(seriesId);
+      setLinkedSeries((prev) => prev.filter((l) => l.seriesId !== seriesId));
+      setUpdateResults((prev) => {
+        const next = { ...prev };
+        delete next[seriesId];
+        return next;
+      });
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const handleInstallBundled = async () => {
     setInstallingBundled(true);
@@ -700,6 +858,7 @@ export function SuwayomiView({
     try {
       const snap = await suwayomiEnqueueDownloads({
         mangaId: selectedManga.id,
+        sourceId: selectedManga.sourceId,
         seriesTitle: selectedManga.title,
         author: selectedManga.author,
         description: selectedManga.description,
@@ -869,6 +1028,19 @@ export function SuwayomiView({
                 }}
               >
                 Browse &amp; Download
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "updates"}
+                className={`btn ${activeTab === "updates" ? "btn-active" : "btn-ghost"}`}
+                style={{ height: 30, padding: "0 12px", fontSize: 12, borderRadius: 0 }}
+                onClick={() => {
+                  setShowConfig(false);
+                  setActiveTab("updates");
+                }}
+              >
+                Updates{totalNewUpdatesCount > 0 ? ` (${totalNewUpdatesCount})` : ""}
               </button>
               <button
                 type="button"
@@ -1113,6 +1285,174 @@ export function SuwayomiView({
                 )}
               </div>
             </form>
+          </div>
+        ) : activeTab === "updates" ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 12,
+                padding: "14px 16px",
+                border: "1px solid var(--border-subtle)",
+                backgroundColor: "var(--bg-surface)",
+                borderRadius: 0,
+              }}
+            >
+              <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <h1
+                  style={{
+                    margin: 0,
+                    fontFamily: "var(--font-serif)",
+                    fontSize: 19,
+                    fontWeight: 600,
+                  }}
+                >
+                  Series Updates
+                </h1>
+                <div className="desk-meta" style={{ fontSize: 12 }}>
+                  {linkedSeries.length === 0
+                    ? "No series are linked to Suwayomi yet."
+                    : `${linkedSeries.length} linked series tracked for new chapters.`}
+                </div>
+                {updatesNotice && (
+                  <div className="desk-meta" style={{ fontSize: 12, color: "var(--ink-primary)" }}>
+                    {updatesNotice}
+                  </div>
+                )}
+              </div>
+
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={checkingAllUpdates || linkedSeries.length === 0 || !isConnected}
+                  onClick={() => void handleCheckAllUpdates()}
+                >
+                  <RefreshCw size={13} strokeWidth={1.75} aria-hidden="true" />
+                  {checkingAllUpdates ? "Checking All..." : "Check All for Updates"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={totalNewUpdatesCount === 0}
+                  onClick={() => void handleDownloadAllUpdates()}
+                >
+                  <Download size={13} strokeWidth={1.75} aria-hidden="true" />
+                  Download All New{totalNewUpdatesCount > 0 ? ` (${totalNewUpdatesCount})` : ""}
+                </button>
+              </div>
+            </div>
+
+            {linkedSeries.length === 0 ? (
+              <div
+                style={{
+                  padding: 20,
+                  border: "1px solid var(--border-subtle)",
+                  backgroundColor: "var(--bg-surface)",
+                  fontSize: 13,
+                  color: "var(--ink-secondary)",
+                  borderRadius: 0,
+                }}
+              >
+                Downloading chapters from Suwayomi automatically links the series here.
+                For series already in your library, open the series page and click Link to Suwayomi.
+              </div>
+            ) : (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  border: "1px solid var(--border-subtle)",
+                  backgroundColor: "var(--bg-surface)",
+                  borderRadius: 0,
+                }}
+              >
+                {linkedSeries.map((link, idx) => {
+                  const res = updateResults[link.seriesId];
+                  const newCount = res && !res.error ? res.newChapters.length : 0;
+                  const lastCheckedLabel = link.lastCheckedAt
+                    ? new Date(link.lastCheckedAt).toLocaleString()
+                    : "Never checked";
+                  return (
+                    <div
+                      key={link.seriesId}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        flexWrap: "wrap",
+                        gap: 12,
+                        padding: "12px 14px",
+                        borderBottom:
+                          idx < linkedSeries.length - 1
+                            ? "1px solid var(--border-subtle)"
+                            : "none",
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: "1 1 260px" }}>
+                        <div style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-primary)" }}>
+                          {link.seriesName}
+                        </div>
+                        <div className="desk-meta" style={{ fontSize: 11 }}>
+                          Linked to "{link.mangaTitle}" · ./library/{link.categoryFolder}/ ·{" "}
+                          {lastCheckedLabel}
+                        </div>
+                        {res?.error ? (
+                          <div className="desk-meta" style={{ fontSize: 11, color: "var(--ink-primary)", marginTop: 3 }}>
+                            Error: {res.error}
+                          </div>
+                        ) : newCount > 0 ? (
+                          <div style={{ fontSize: 12, fontWeight: 600, color: "var(--accent)", marginTop: 3 }}>
+                            {newCount} new chapter{newCount === 1 ? "" : "s"} available
+                          </div>
+                        ) : res ? (
+                          <div className="desk-meta" style={{ fontSize: 11, marginTop: 3 }}>
+                            Up to date ({res.remoteChapterCount} remote chapters)
+                          </div>
+                        ) : null}
+                      </div>
+
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        {newCount > 0 && res && (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            style={{ height: 28, fontSize: 12 }}
+                            onClick={() => void handleEnqueueSeriesUpdate(res)}
+                          >
+                            <Download size={12} strokeWidth={1.75} aria-hidden="true" />
+                            Download {newCount} New
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ height: 28, fontSize: 12 }}
+                          disabled={checkingSeriesId === link.seriesId || checkingAllUpdates || !isConnected}
+                          onClick={() => void handleCheckOneUpdate(link.seriesId)}
+                        >
+                          <RefreshCw size={12} strokeWidth={1.75} aria-hidden="true" />
+                          {checkingSeriesId === link.seriesId ? "Checking..." : "Check"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-icon btn-ghost"
+                          style={{ width: 28, height: 28 }}
+                          title="Unlink series"
+                          aria-label={`Unlink ${link.seriesName}`}
+                          onClick={() => void handleUnlinkSeries(link.seriesId)}
+                        >
+                          <Trash2 size={13} strokeWidth={1.75} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         ) : activeTab === "downloads" ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>

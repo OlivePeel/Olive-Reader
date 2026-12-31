@@ -17,6 +17,11 @@ import {
 import { CategoryIcon } from "../lib/categoryIcons";
 import {
   addLibrarySource,
+  anilistBeginOAuthLogin,
+  anilistConnect,
+  anilistDisconnect,
+  anilistGetStatus,
+  anilistSetGlobalAutoSync,
   createCustomCategory,
   formatFileSize,
   isTauriRuntime,
@@ -34,6 +39,7 @@ import { ShortcutEditor } from "./ShortcutEditor";
 import {
   LIBRARY_CARD_SIZE_OPTIONS,
   THEME_OPTIONS,
+  type AniListAccountStatusDto,
   type AppSettings,
   type CategorySummary,
   type LibraryCardSize,
@@ -153,6 +159,114 @@ export function SettingsDrawer({
   const [runtimeStatus, setRuntimeStatus] = useState<SuwayomiRuntimeStatus | null>(null);
   const [runtimeProgress, setRuntimeProgress] =
     useState<SuwayomiRuntimeProgressEvent | null>(null);
+
+  const [anilistStatus, setAniListStatus] = useState<AniListAccountStatusDto | null>(null);
+  const [anilistTokenInput, setAniListTokenInput] = useState("");
+  const [anilistBusy, setAniListBusy] = useState(false);
+  const [anilistNotice, setAniListNotice] = useState<string | null>(null);
+  const [anilistError, setAniListError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    anilistGetStatus()
+      .then((st) => {
+        if (!cancelled) {
+          setAniListStatus(st);
+        }
+      })
+      .catch(() => {});
+
+    let unlisten: (() => void) | null = null;
+    listen<AniListAccountStatusDto>("anilist-auth-updated", (event) => {
+      if (!cancelled) {
+        setAniListStatus(event.payload);
+        setAniListTokenInput("");
+        setAniListError(null);
+        setAniListNotice(
+          `Connected as ${event.payload.viewerName ?? "AniList user"}.`
+        );
+      }
+    })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  const handleAniListSignIn = async () => {
+    setAniListBusy(true);
+    setAniListError(null);
+    setAniListNotice(null);
+    try {
+      await anilistBeginOAuthLogin();
+      setAniListNotice(
+        "Browser opened — click Authorize on AniList. If AniList displays a token, paste it below."
+      );
+    } catch (err) {
+      setAniListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAniListBusy(false);
+    }
+  };
+
+  const handleAniListConnect = async () => {
+    const token = anilistTokenInput.trim();
+    if (!token) {
+      setAniListError("Paste your AniList access token first.");
+      return;
+    }
+    setAniListBusy(true);
+    setAniListError(null);
+    setAniListNotice(null);
+    try {
+      const st = await anilistConnect({
+        accessToken: token,
+      });
+      setAniListStatus(st);
+      setAniListTokenInput("");
+      setAniListNotice(`Connected as ${st.viewerName ?? "AniList user"}.`);
+    } catch (err) {
+      setAniListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAniListBusy(false);
+    }
+  };
+
+  const handleAniListDisconnect = async () => {
+    setAniListBusy(true);
+    setAniListError(null);
+    setAniListNotice(null);
+    try {
+      const st = await anilistDisconnect();
+      setAniListStatus(st);
+      setAniListNotice("Disconnected from AniList.");
+    } catch (err) {
+      setAniListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAniListBusy(false);
+    }
+  };
+
+  const handleAniListToggleGlobalAutoSync = async () => {
+    if (!anilistStatus) return;
+    setAniListBusy(true);
+    setAniListError(null);
+    try {
+      const st = await anilistSetGlobalAutoSync(!anilistStatus.autoSyncEnabled);
+      setAniListStatus(st);
+    } catch (err) {
+      setAniListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAniListBusy(false);
+    }
+  };
 
   useEffect(() => {
     setSuwayomiUrlInput(settings.suwayomiUrl);
@@ -1056,6 +1170,100 @@ export function SettingsDrawer({
                 )}
               </div>
             )}
+          </div>
+
+          <div className="control-group">
+            <div className="control-label">AniList Tracking</div>
+            <div className="storage-row" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <p className="desk-meta" style={{ margin: 0 }}>
+                Link your AniList account to track manga and light novels. Each linked
+                series can turn automatic updates on or off individually. Credentials
+                stay in ./data/anilist.json.
+              </p>
+
+              {anilistStatus?.connected ? (
+                <>
+                  <div className="desk-meta" style={{ margin: 0, fontWeight: 600, color: "var(--ink-primary)" }}>
+                    Connected as {anilistStatus.viewerName ?? "AniList user"}
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className={`btn ${anilistStatus.autoSyncEnabled ? "btn-active" : ""}`}
+                      style={{ flex: 1, height: 32 }}
+                      disabled={anilistBusy}
+                      aria-pressed={anilistStatus.autoSyncEnabled}
+                      onClick={() => void handleAniListToggleGlobalAutoSync()}
+                    >
+                      Auto-Update AniList: {anilistStatus.autoSyncEnabled ? "On" : "Off"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ height: 32 }}
+                      disabled={anilistBusy}
+                      onClick={() => void handleAniListDisconnect()}
+                    >
+                      Disconnect
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ height: 34 }}
+                    disabled={anilistBusy}
+                    onClick={() => void handleAniListSignIn()}
+                  >
+                    {anilistBusy ? "Opening AniList..." : "Sign in with AniList"}
+                  </button>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      type="password"
+                      className="search-input"
+                      style={{ flex: 1, paddingLeft: 10, height: 32 }}
+                      placeholder="Paste token from AniList (if shown)..."
+                      aria-label="AniList access token"
+                      value={anilistTokenInput}
+                      onChange={(e) => {
+                        setAniListTokenInput(e.target.value);
+                        setAniListError(null);
+                        setAniListNotice(null);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ height: 32, whiteSpace: "nowrap" }}
+                      disabled={anilistBusy || !anilistTokenInput.trim()}
+                      onClick={() => void handleAniListConnect()}
+                    >
+                      Connect
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {anilistNotice && (
+                <div className="scan-banner" role="status" style={{ margin: 0 }}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Check size={13} strokeWidth={2} aria-hidden="true" />
+                    {anilistNotice}
+                  </span>
+                </div>
+              )}
+              {anilistError && (
+                <div
+                  className="desk-meta"
+                  role="alert"
+                  style={{ color: "var(--ink-primary)", margin: 0 }}
+                >
+                  {anilistError}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="control-group">

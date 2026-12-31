@@ -21,6 +21,7 @@ pub enum SettingsError {
 pub struct AppSettings {
     pub theme: String,
     pub library_card_size: String,
+    pub library_sort_mode: String,
     pub book_layout: String,
     pub manga_direction: String,
     pub manga_layout: String,
@@ -52,6 +53,7 @@ impl Default for AppSettings {
         Self {
             theme: "parchment-olive".to_string(),
             library_card_size: "medium".to_string(),
+            library_sort_mode: "recent-read".to_string(),
             book_layout: "spread".to_string(),
             manga_direction: "ltr".to_string(),
             manga_layout: "spread".to_string(),
@@ -78,6 +80,10 @@ impl AppSettings {
         self.library_card_size = match self.library_card_size.as_str() {
             "small" | "medium" | "large" | "xlarge" => self.library_card_size,
             _ => "medium".to_string(),
+        };
+        self.library_sort_mode = match self.library_sort_mode.as_str() {
+            "recent-read" | "recent-added" | "title" => self.library_sort_mode,
+            _ => "recent-read".to_string(),
         };
         self.book_layout = match self.book_layout.as_str() {
             "spread" | "single" | "scroll" => self.book_layout,
@@ -168,13 +174,16 @@ mod tests {
         let path = tmp.path().join("settings.json");
 
         let mut settings = AppSettings::default();
+        assert_eq!(settings.library_sort_mode, "recent-read");
         settings.theme = "candlelight-dusk".to_string();
         settings.library_card_size = "large".to_string();
+        settings.library_sort_mode = "title".to_string();
         settings.font_size = 99.0; // should clamp to 32.0
         settings.line_height = 0.5; // should clamp to 1.2
 
         let saved = settings.save_atomic(&path).expect("save_atomic");
         assert_eq!(saved.library_card_size, "large");
+        assert_eq!(saved.library_sort_mode, "title");
         assert_eq!(saved.font_size, 32.0);
         assert_eq!(saved.line_height, 1.2);
         assert_eq!(AppSettings::default().manga_direction, "ltr");
@@ -185,7 +194,10 @@ mod tests {
 
         let mut invalid = AppSettings::default();
         invalid.library_card_size = "gigantic".to_string();
-        assert_eq!(invalid.sanitize().library_card_size, "medium");
+        invalid.library_sort_mode = "random".to_string();
+        let sanitized = invalid.sanitize();
+        assert_eq!(sanitized.library_card_size, "medium");
+        assert_eq!(sanitized.library_sort_mode, "recent-read");
     }
 
     #[test]

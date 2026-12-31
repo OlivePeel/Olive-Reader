@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   ArrowLeft,
   Bookmark,
@@ -27,6 +28,9 @@ import {
 } from "lucide-react";
 import { loadCustomFonts, formatCssFontFamily, type CustomFontEntry } from "../lib/customFonts";
 import {
+  anilistGetBookSeriesLink,
+  anilistSyncSeriesNow,
+  anilistUpdateSeriesLink,
   createBookmark,
   deleteBookmark,
   exportAnnotations,
@@ -61,6 +65,7 @@ import {
 import { parseAnchor } from "../readers/reflowable/paginator";
 import {
   THEME_OPTIONS,
+  type AniListSeriesLinkDto,
   type AppSettings,
   type BookLayoutMode,
   type BookListItem,
@@ -233,6 +238,45 @@ export function ReaderShell({
 
   // Next volume in series (for non-manga books too)
   const [nextSeriesBook, setNextSeriesBook] = useState<BookListItem | null>(null);
+
+  // Linked AniList tracking for current book's series
+  const [anilistLink, setAniListLink] = useState<AniListSeriesLinkDto | null>(null);
+  const [anilistBusy, setAniListBusy] = useState(false);
+
+  useEffect(() => {
+    const bid = book?.id ?? null;
+    if (!bid) {
+      setAniListLink(null);
+      return;
+    }
+    let cancelled = false;
+    anilistGetBookSeriesLink(bid)
+      .then((link) => {
+        if (!cancelled) setAniListLink(link);
+      })
+      .catch(() => {
+        if (!cancelled) setAniListLink(null);
+      });
+
+    let unlisten: (() => void) | null = null;
+    listen<AniListSeriesLinkDto>("anilist-sync-updated", (event) => {
+      if (!cancelled) {
+        setAniListLink((prev) =>
+          prev && prev.seriesId === event.payload.seriesId ? event.payload : prev
+        );
+      }
+    })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [book?.id]);
 
   // Current reading location (for bookmarking & progress persistence)
   const [currentAnchor, setCurrentAnchor] = useState<string>("");
@@ -1881,9 +1925,7 @@ export function ReaderShell({
                         <div className="control-label">
                           <span>Zoom</span>
                           <span>
-                            {mangaMeta?.fitMode === "custom"
-                              ? `${mangaMeta.zoomPercent}%`
-                              : "100%"}
+                            {mangaMeta ? `${mangaMeta.zoomPercent}%` : "—"}
                           </span>
                         </div>
                         <div style={{ display: "flex", gap: 6 }}>
@@ -1892,8 +1934,7 @@ export function ReaderShell({
                             className="btn"
                             style={{ flex: 1 }}
                             disabled={
-                              mangaMeta?.fitMode === "custom" &&
-                              mangaMeta.zoomPercent <= 50
+                              !mangaMeta || mangaMeta.zoomPercent <= 15
                             }
                             onClick={() => {
                               mangaControlSeqRef.current += 1;
@@ -1926,8 +1967,7 @@ export function ReaderShell({
                             className="btn"
                             style={{ flex: 1 }}
                             disabled={
-                              mangaMeta?.fitMode === "custom" &&
-                              mangaMeta.zoomPercent >= 250
+                              !mangaMeta || mangaMeta.zoomPercent >= 400
                             }
                             onClick={() => {
                               mangaControlSeqRef.current += 1;
@@ -1959,7 +1999,7 @@ export function ReaderShell({
                               });
                             }}
                           >
-                            Cover Offset: {mangaMeta?.coverOffset ? "On" : "Off"}
+                            Shift Spread (+1): {mangaMeta?.coverOffset ? "On" : "Off"}
                           </button>
                         </div>
                       )}
@@ -2027,6 +2067,59 @@ export function ReaderShell({
                         </div>
                         <div className="storage-row-path">{book.contentHash}</div>
                       </div>
+
+                      {anilistLink && (
+                        <div className="storage-row" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div className="storage-row-label">AniList Tracking</div>
+                          <div className="desk-meta" style={{ fontSize: 12 }}>
+                            {anilistLink.mediaTitle} ·{" "}
+                            {anilistLink.lastSyncedProgress > 0
+                              ? `Synced ${anilistLink.syncUnit === "volumes" ? "Vol." : "Ch."} ${anilistLink.lastSyncedProgress}`
+                              : "Not synced yet"}
+                          </div>
+                          {anilistLink.lastError && (
+                            <div className="desk-meta" style={{ fontSize: 11, color: "var(--ink-primary)" }}>
+                              {anilistLink.lastError}
+                            </div>
+                          )}
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              className={`btn ${anilistLink.autoSync ? "btn-active" : ""}`}
+                              style={{ flex: 1, height: 28, fontSize: 11 }}
+                              disabled={anilistBusy}
+                              aria-pressed={anilistLink.autoSync}
+                              onClick={() => {
+                                setAniListBusy(true);
+                                anilistUpdateSeriesLink({
+                                  seriesId: anilistLink.seriesId,
+                                  autoSync: !anilistLink.autoSync,
+                                })
+                                  .then((updated) => setAniListLink(updated))
+                                  .catch(() => {})
+                                  .finally(() => setAniListBusy(false));
+                              }}
+                            >
+                              Auto-Update: {anilistLink.autoSync ? "On" : "Off"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ height: 28, fontSize: 11 }}
+                              disabled={anilistBusy}
+                              onClick={() => {
+                                setAniListBusy(true);
+                                anilistSyncSeriesNow(anilistLink.seriesId)
+                                  .then((res) => setAniListLink(res.link))
+                                  .catch(() => {})
+                                  .finally(() => setAniListBusy(false));
+                              }}
+                            >
+                              Sync Now
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                       <div
                         style={{

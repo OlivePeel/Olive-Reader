@@ -1,24 +1,55 @@
 import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   ArrowLeft,
   BookOpen,
   Check,
+  Download,
   Image,
   Layers,
+  Link2,
+  Link2Off,
   Pencil,
   Play,
+  RefreshCw,
+  Search,
+  X,
 } from "lucide-react";
 import {
+  anilistBeginOAuthLogin,
+  anilistConnect,
+  anilistGetSeriesLink,
+  anilistGetStatus,
+  anilistLinkSeries,
+  anilistSearchMedia,
+  anilistSyncSeriesNow,
+  anilistUnlinkSeries,
+  anilistUpdateSeriesLink,
   batchUpdateReadingProgress,
   formatFileSize,
   getBookCoverUrl,
+  suwayomiCheckSeriesUpdates,
+  suwayomiEnqueueDownloads,
+  suwayomiGetSeriesLink,
+  suwayomiLinkSeries,
+  suwayomiSearchManga,
+  suwayomiUnlinkSeries,
 } from "../lib/ipc";
 import { pickSeriesThumbnailForLoad } from "../lib/seriesThumbnail";
 import type {
+  AniListAccountStatusDto,
+  AniListMediaSearchItem,
+  AniListRemoteStatus,
+  AniListSeriesLinkDto,
+  AniListSyncUnit,
   BatchReadingProgressEntry,
   BookListItem,
   SeriesSummary,
+  SuwayomiChapterItem,
+  SuwayomiMangaItem,
+  SuwayomiSeriesLinkDto,
+  SuwayomiSeriesUpdateDto,
   ViewMode,
 } from "../types/olive";
 import type { ContextMenuTarget } from "./AppContextMenu";
@@ -95,6 +126,16 @@ function pickContinueBook(sortedBooks: BookListItem[]): BookListItem | null {
   return sortedBooks[0];
 }
 
+function formatChapterRangeLabel(chapters: SuwayomiChapterItem[]): string {
+  if (chapters.length === 0) return "";
+  const formatOne = (ch: SuwayomiChapterItem) =>
+    Number.isFinite(ch.chapterNumber) && ch.chapterNumber >= 0
+      ? `Ch. ${Number.isInteger(ch.chapterNumber) ? ch.chapterNumber : ch.chapterNumber}`
+      : ch.name;
+  if (chapters.length === 1) return formatOne(chapters[0]);
+  return `${formatOne(chapters[0])} - ${formatOne(chapters[chapters.length - 1])}`;
+}
+
 export function SeriesView({
   series,
   books: providedBooks,
@@ -116,6 +157,357 @@ export function SeriesView({
   const [failedThumbIds, setFailedThumbIds] = useState<Record<number, boolean>>(
     {}
   );
+
+  // Suwayomi update-check & linking state
+  const [suwayomiLink, setSuwayomiLink] = useState<SuwayomiSeriesLinkDto | null>(null);
+
+  // AniList tracking & per-series auto-sync state
+  const [anilistStatus, setAniListStatus] = useState<AniListAccountStatusDto | null>(null);
+  const [anilistLink, setAniListLink] = useState<AniListSeriesLinkDto | null>(null);
+  const [showAniListPanel, setShowAniListPanel] = useState<boolean>(false);
+  const [anilistQuery, setAniListQuery] = useState<string>(series.name);
+  const [anilistResults, setAniListResults] = useState<AniListMediaSearchItem[]>([]);
+  const [anilistSearching, setAniListSearching] = useState<boolean>(false);
+  const [anilistAutoOnLink, setAniListAutoOnLink] = useState<boolean>(true);
+  const [anilistBusy, setAniListBusy] = useState<boolean>(false);
+  const [anilistTokenInput, setAniListTokenInput] = useState<string>("");
+  const [anilistNotice, setAniListNotice] = useState<string | null>(null);
+  const [anilistError, setAniListError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setShowAniListPanel(false);
+    setAniListQuery(series.name);
+    setAniListResults([]);
+    setAniListNotice(null);
+    setAniListError(null);
+    setAniListAutoOnLink(true);
+  }, [series.id, series.name]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!isTauriRuntime()) return;
+    anilistGetStatus()
+      .then((st) => {
+        if (!cancelled) setAniListStatus(st);
+      })
+      .catch(() => {});
+    anilistGetSeriesLink(series.id)
+      .then((link) => {
+        if (!cancelled) setAniListLink(link);
+      })
+      .catch(() => {
+        if (!cancelled) setAniListLink(null);
+      });
+
+    let unlisten: (() => void) | null = null;
+    let unlistenAuth: (() => void) | null = null;
+    listen<AniListSeriesLinkDto>("anilist-sync-updated", (event) => {
+      if (!cancelled && event.payload.seriesId === series.id) {
+        setAniListLink(event.payload);
+      }
+    })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+
+    listen<AniListAccountStatusDto>("anilist-auth-updated", (event) => {
+      if (!cancelled) {
+        setAniListStatus(event.payload);
+        setAniListTokenInput("");
+        setAniListError(null);
+        setAniListNotice(
+          `Connected as ${event.payload.viewerName ?? "AniList user"}.`
+        );
+      }
+    })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlistenAuth = stop;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+      if (unlistenAuth) unlistenAuth();
+    };
+  }, [series.id, dataVersion]);
+
+  const handleAniListSignIn = async () => {
+    setAniListBusy(true);
+    setAniListError(null);
+    setAniListNotice(null);
+    try {
+      await anilistBeginOAuthLogin();
+      setAniListNotice(
+        "Browser opened — click Authorize on AniList. If AniList displays a token, paste it below."
+      );
+    } catch (err) {
+      setAniListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAniListBusy(false);
+    }
+  };
+
+  const handleAniListConnectToken = async () => {
+    const clean = anilistTokenInput.trim();
+    if (!clean) {
+      setAniListError("Paste your AniList access token first.");
+      return;
+    }
+    setAniListBusy(true);
+    setAniListError(null);
+    setAniListNotice(null);
+    try {
+      const st = await anilistConnect({ accessToken: clean });
+      setAniListStatus(st);
+      setAniListTokenInput("");
+      setAniListNotice(`Connected as ${st.viewerName ?? "AniList user"}.`);
+    } catch (err) {
+      setAniListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAniListBusy(false);
+    }
+  };
+
+  const handleAniListSearch = async (event?: React.FormEvent) => {
+    event?.preventDefault();
+    const trimmed = anilistQuery.trim();
+    if (!trimmed) return;
+    setAniListSearching(true);
+    setAniListError(null);
+    try {
+      const items = await anilistSearchMedia(trimmed);
+      setAniListResults(items);
+    } catch (err) {
+      setAniListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAniListSearching(false);
+    }
+  };
+
+  const handleAniListPickMedia = async (item: AniListMediaSearchItem) => {
+    setAniListBusy(true);
+    setAniListError(null);
+    setAniListNotice(null);
+    try {
+      const isNovel =
+        series.categoryKind.toLowerCase() === "book" || item.format === "NOVEL";
+      const unit: AniListSyncUnit = isNovel ? "volumes" : "chapters";
+      const initialProg = isNovel
+        ? item.userProgressVolumes ?? 0
+        : item.userProgress ?? 0;
+      const linked = await anilistLinkSeries({
+        seriesId: series.id,
+        anilistMediaId: item.id,
+        mediaTitle: item.title,
+        mediaFormat: item.format,
+        totalChapters: item.chapters,
+        totalVolumes: item.volumes,
+        syncUnit: unit,
+        autoSync: anilistAutoOnLink,
+        remoteStatus: (item.userListStatus as AniListRemoteStatus | null) ?? "CURRENT",
+        initialSyncedProgress: initialProg,
+      });
+      setAniListLink(linked);
+      setShowAniListPanel(false);
+      setAniListResults([]);
+      setAniListNotice(
+        `Linked to "${item.title}" (auto-update ${linked.autoSync ? "On" : "Off"}).`
+      );
+    } catch (err) {
+      setAniListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAniListBusy(false);
+    }
+  };
+
+  const handleAniListUpdateLink = async (patch: {
+    autoSync?: boolean;
+    syncUnit?: AniListSyncUnit;
+    remoteStatus?: AniListRemoteStatus;
+  }) => {
+    if (!anilistLink) return;
+    setAniListBusy(true);
+    setAniListError(null);
+    try {
+      const updated = await anilistUpdateSeriesLink({
+        seriesId: series.id,
+        ...patch,
+      });
+      setAniListLink(updated);
+    } catch (err) {
+      setAniListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAniListBusy(false);
+    }
+  };
+
+  const handleAniListSyncNow = async () => {
+    if (!anilistLink) return;
+    setAniListBusy(true);
+    setAniListError(null);
+    setAniListNotice(null);
+    try {
+      const res = await anilistSyncSeriesNow(series.id);
+      setAniListLink(res.link);
+      setAniListNotice(res.message);
+    } catch (err) {
+      setAniListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAniListBusy(false);
+    }
+  };
+
+  const handleAniListUnlink = async () => {
+    try {
+      await anilistUnlinkSeries(series.id);
+      setAniListLink(null);
+      setAniListNotice(null);
+      setAniListError(null);
+    } catch (err) {
+      setAniListError(err instanceof Error ? err.message : String(err));
+    }
+  };
+  const [checkingUpdates, setCheckingUpdates] = useState<boolean>(false);
+  const [updateCheck, setUpdateCheck] = useState<SuwayomiSeriesUpdateDto | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateQueuedNotice, setUpdateQueuedNotice] = useState<string | null>(null);
+  const [enqueueingUpdates, setEnqueueingUpdates] = useState<boolean>(false);
+  const [showLinkPanel, setShowLinkPanel] = useState<boolean>(false);
+  const [linkQuery, setLinkQuery] = useState<string>(series.name);
+  const [linkResults, setLinkResults] = useState<SuwayomiMangaItem[]>([]);
+  const [linkSearching, setLinkSearching] = useState<boolean>(false);
+  const [linkingMangaId, setLinkingMangaId] = useState<number | null>(null);
+
+  useEffect(() => {
+    setUpdateCheck(null);
+    setUpdateError(null);
+    setUpdateQueuedNotice(null);
+    setShowLinkPanel(false);
+    setLinkQuery(series.name);
+    setLinkResults([]);
+  }, [series.id, series.name]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!isTauriRuntime()) return;
+    suwayomiGetSeriesLink(series.id)
+      .then((link) => {
+        if (!cancelled) setSuwayomiLink(link);
+      })
+      .catch(() => {
+        if (!cancelled) setSuwayomiLink(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [series.id, dataVersion]);
+
+  const handleCheckUpdates = async () => {
+    if (!suwayomiLink || checkingUpdates) return;
+    setCheckingUpdates(true);
+    setUpdateError(null);
+    setUpdateQueuedNotice(null);
+    try {
+      const result = await suwayomiCheckSeriesUpdates(series.id);
+      setSuwayomiLink(result.link);
+      setUpdateCheck(result);
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const handleDownloadNewChapters = async () => {
+    if (!suwayomiLink || !updateCheck || updateCheck.newChapters.length === 0 || enqueueingUpdates) {
+      return;
+    }
+    setEnqueueingUpdates(true);
+    setUpdateError(null);
+    try {
+      const chaptersToQueue = updateCheck.newChapters.map((ch) => ({
+        chapterId: ch.id,
+        name: ch.name,
+        chapterNumber: ch.chapterNumber,
+      }));
+      await suwayomiEnqueueDownloads({
+        mangaId: suwayomiLink.suwayomiMangaId,
+        sourceId: suwayomiLink.suwayomiSourceId,
+        seriesTitle: series.name,
+        author: updateCheck.author,
+        description: updateCheck.description ?? series.description,
+        targetCategoryFolder: suwayomiLink.categoryFolder,
+        chapters: chaptersToQueue,
+      });
+      setUpdateQueuedNotice(
+        `Queued ${chaptersToQueue.length} new chapter${chaptersToQueue.length === 1 ? "" : "s"} for download. Your library will auto-rescan when finished.`
+      );
+      setUpdateCheck(null);
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setEnqueueingUpdates(false);
+    }
+  };
+
+  const handleUnlinkSuwayomi = async () => {
+    try {
+      await suwayomiUnlinkSeries(series.id);
+      setSuwayomiLink(null);
+      setUpdateCheck(null);
+      setUpdateError(null);
+      setUpdateQueuedNotice(null);
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSearchLink = async (event?: React.FormEvent) => {
+    event?.preventDefault();
+    const trimmed = linkQuery.trim();
+    if (!trimmed) return;
+    setLinkSearching(true);
+    setUpdateError(null);
+    try {
+      const res = await suwayomiSearchManga({
+        sourceId: "all",
+        query: trimmed,
+        page: 1,
+        mode: "POPULAR",
+      });
+      setLinkResults(res.mangas.slice(0, 12));
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLinkSearching(false);
+    }
+  };
+
+  const handlePickLinkResult = async (manga: SuwayomiMangaItem) => {
+    setLinkingMangaId(manga.id);
+    setUpdateError(null);
+    try {
+      const linked = await suwayomiLinkSeries({
+        seriesId: series.id,
+        mangaId: manga.id,
+        sourceId: manga.sourceId,
+        mangaTitle: manga.title,
+      });
+      setSuwayomiLink(linked);
+      setShowLinkPanel(false);
+      setLinkResults([]);
+      setUpdateCheck(null);
+      setUpdateQueuedNotice(`Linked to "${manga.title}". Click Check for New Chapters to scan for updates.`);
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLinkingMangaId(null);
+    }
+  };
 
   useEffect(() => {
     setFetchedBooks([]);
@@ -495,6 +887,63 @@ export function SeriesView({
                   : "Start Series"}
               </button>
 
+              {suwayomiLink ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={checkingUpdates}
+                    onClick={() => void handleCheckUpdates()}
+                    title={`Linked to "${suwayomiLink.mangaTitle}" in Suwayomi`}
+                  >
+                    <RefreshCw size={13} strokeWidth={1.75} aria-hidden="true" />
+                    {checkingUpdates ? "Checking..." : "Check for New Chapters"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    title={`Unlink from Suwayomi (${suwayomiLink.mangaTitle})`}
+                    aria-label="Unlink from Suwayomi"
+                    onClick={() => void handleUnlinkSuwayomi()}
+                  >
+                    <Link2Off size={13} strokeWidth={1.75} aria-hidden="true" />
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowLinkPanel((prev) => !prev)}
+                >
+                  <Link2 size={13} strokeWidth={1.75} aria-hidden="true" />
+                  Link to Suwayomi
+                </button>
+              )}
+
+              {anilistLink ? (
+                <button
+                  type="button"
+                  className={`btn ${anilistLink.autoSync ? "btn-active" : ""}`}
+                  disabled={anilistBusy}
+                  aria-pressed={anilistLink.autoSync}
+                  title={`Toggle automatic AniList updates for "${anilistLink.mediaTitle}"`}
+                  onClick={() =>
+                    void handleAniListUpdateLink({ autoSync: !anilistLink.autoSync })
+                  }
+                >
+                  AniList Auto: {anilistLink.autoSync ? "On" : "Off"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowAniListPanel((prev) => !prev)}
+                >
+                  <Link2 size={13} strokeWidth={1.75} aria-hidden="true" />
+                  Link to AniList
+                </button>
+              )}
+
               {continueTarget && (
                 <span className="desk-meta">
                   Next up: {continueTarget.title}
@@ -504,6 +953,448 @@ export function SeriesView({
           </div>
         </div>
       </div>
+
+      {/* Inline Suwayomi Link Panel */}
+      {showLinkPanel && !suwayomiLink && (
+        <div
+          style={{
+            padding: 16,
+            border: "1px solid var(--border-subtle)",
+            backgroundColor: "var(--bg-surface)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 12,
+            borderRadius: 0,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-primary)" }}>
+              Link "{series.name}" to a Suwayomi manga
+            </span>
+            <button
+              type="button"
+              className="btn btn-icon btn-ghost"
+              style={{ width: 26, height: 26 }}
+              onClick={() => setShowLinkPanel(false)}
+              aria-label="Close link panel"
+            >
+              <X size={13} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </div>
+          <form onSubmit={(e) => void handleSearchLink(e)} style={{ display: "flex", gap: 8 }}>
+            <div className="search-field" style={{ flex: 1 }}>
+              <Search size={14} strokeWidth={1.75} className="search-field-icon" aria-hidden="true" />
+              <input
+                type="search"
+                className="search-input"
+                placeholder="Search manga title across installed sources..."
+                value={linkQuery}
+                onChange={(e) => setLinkQuery(e.target.value)}
+              />
+            </div>
+            <button type="submit" className="btn btn-primary" disabled={linkSearching}>
+              {linkSearching ? "Searching..." : "Search"}
+            </button>
+          </form>
+          {linkResults.length > 0 && (
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                border: "1px solid var(--border-subtle)",
+                backgroundColor: "var(--bg-page)",
+                maxHeight: 260,
+                overflowY: "auto",
+                borderRadius: 0,
+              }}
+            >
+              {linkResults.map((item, idx) => (
+                <div
+                  key={`${item.sourceId}-${item.id}`}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    padding: "8px 12px",
+                    borderBottom:
+                      idx < linkResults.length - 1 ? "1px solid var(--border-subtle)" : "none",
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        fontSize: 13,
+                        fontWeight: 600,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {item.title}
+                    </div>
+                    <div className="desk-meta" style={{ fontSize: 11 }}>
+                      {item.author ? `${item.author} · ` : ""}Source #{item.sourceId}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ height: 28, fontSize: 12 }}
+                    disabled={linkingMangaId !== null}
+                    onClick={() => void handlePickLinkResult(item)}
+                  >
+                    {linkingMangaId === item.id ? "Linking..." : "Link"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Inline AniList Link Panel */}
+      {showAniListPanel && !anilistLink && (
+        <div
+          style={{
+            padding: 16,
+            border: "1px solid var(--border-subtle)",
+            backgroundColor: "var(--bg-surface)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 12,
+            borderRadius: 0,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-primary)" }}>
+              Link "{series.name}" to AniList
+            </span>
+            <button
+              type="button"
+              className="btn btn-icon btn-ghost"
+              style={{ width: 26, height: 26 }}
+              onClick={() => setShowAniListPanel(false)}
+              aria-label="Close AniList link panel"
+            >
+              <X size={13} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </div>
+
+          {!anilistStatus?.connected ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div className="desk-meta" style={{ fontSize: 12 }}>
+                Sign in with AniList first to search and link this series.
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={anilistBusy}
+                  onClick={() => void handleAniListSignIn()}
+                >
+                  {anilistBusy ? "Opening AniList..." : "Sign in with AniList"}
+                </button>
+                <input
+                  type="password"
+                  className="search-input"
+                  style={{ flex: "1 1 220px", paddingLeft: 10, height: 32 }}
+                  placeholder="Paste token from AniList (if shown)..."
+                  aria-label="AniList access token"
+                  value={anilistTokenInput}
+                  onChange={(e) => {
+                    setAniListTokenInput(e.target.value);
+                    setAniListError(null);
+                    setAniListNotice(null);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ height: 32 }}
+                  disabled={anilistBusy || !anilistTokenInput.trim()}
+                  onClick={() => void handleAniListConnectToken()}
+                >
+                  Connect
+                </button>
+              </div>
+              {anilistNotice && (
+                <div className="desk-meta" role="status" style={{ fontSize: 12, color: "var(--ink-primary)" }}>
+                  {anilistNotice}
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              <form onSubmit={(e) => void handleAniListSearch(e)} style={{ display: "flex", gap: 8 }}>
+                <div className="search-field" style={{ flex: 1 }}>
+                  <Search size={14} strokeWidth={1.75} className="search-field-icon" aria-hidden="true" />
+                  <input
+                    type="search"
+                    className="search-input"
+                    placeholder="Search manga or light novel on AniList..."
+                    value={anilistQuery}
+                    onChange={(e) => setAniListQuery(e.target.value)}
+                  />
+                </div>
+                <button type="submit" className="btn btn-primary" disabled={anilistSearching}>
+                  {anilistSearching ? "Searching..." : "Search AniList"}
+                </button>
+              </form>
+
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--ink-primary)", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={anilistAutoOnLink}
+                  onChange={(e) => setAniListAutoOnLink(e.target.checked)}
+                />
+                Auto-update AniList when I finish chapters or volumes
+              </label>
+            </>
+          )}
+
+          {anilistError && (
+            <div className="desk-meta" role="alert" style={{ color: "var(--ink-primary)" }}>
+              {anilistError}
+            </div>
+          )}
+
+          {anilistResults.length > 0 && (
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                border: "1px solid var(--border-subtle)",
+                backgroundColor: "var(--bg-page)",
+                maxHeight: 260,
+                overflowY: "auto",
+                borderRadius: 0,
+              }}
+            >
+              {anilistResults.map((item, idx) => (
+                <div
+                  key={item.id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    padding: "8px 12px",
+                    borderBottom:
+                      idx < anilistResults.length - 1 ? "1px solid var(--border-subtle)" : "none",
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        fontSize: 13,
+                        fontWeight: 600,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {item.title}
+                    </div>
+                    <div className="desk-meta" style={{ fontSize: 11 }}>
+                      {item.format}
+                      {item.chapters ? ` · ${item.chapters} ch` : ""}
+                      {item.volumes ? ` · ${item.volumes} vol` : ""}
+                      {item.userListStatus ? ` · On list: ${item.userListStatus} (${item.userProgress ?? 0})` : ""}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ height: 28, fontSize: 12 }}
+                    disabled={anilistBusy}
+                    onClick={() => void handleAniListPickMedia(item)}
+                  >
+                    Link
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Linked AniList Tracking Bar */}
+      {anilistLink && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 10,
+            padding: "10px 14px",
+            border: "1px solid var(--border-subtle)",
+            backgroundColor: "var(--bg-surface)",
+            fontSize: 12,
+            borderRadius: 0,
+          }}
+        >
+          <div style={{ minWidth: 0, flex: "1 1 220px" }}>
+            <div style={{ fontWeight: 600, color: "var(--ink-primary)" }}>
+              AniList: {anilistLink.mediaTitle}
+            </div>
+            <div className="desk-meta" style={{ fontSize: 11 }}>
+              {anilistLink.lastSyncedProgress > 0
+                ? `Synced ${anilistLink.syncUnit === "volumes" ? "Vol." : "Ch."} ${anilistLink.lastSyncedProgress}`
+                : "Not synced yet"}
+              {anilistLink.autoSync ? " · Auto-update enabled" : " · Auto-update paused"}
+              {anilistNotice ? ` · ${anilistNotice}` : ""}
+            </div>
+            {(anilistError || anilistLink.lastError) && (
+              <div className="desk-meta" role="alert" style={{ fontSize: 11, color: "var(--ink-primary)", marginTop: 2 }}>
+                {anilistError ?? anilistLink.lastError}
+              </div>
+            )}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className={`btn ${anilistLink.autoSync ? "btn-active" : ""}`}
+              style={{ height: 28, fontSize: 12 }}
+              disabled={anilistBusy}
+              aria-pressed={anilistLink.autoSync}
+              onClick={() =>
+                void handleAniListUpdateLink({ autoSync: !anilistLink.autoSync })
+              }
+            >
+              Auto-Update: {anilistLink.autoSync ? "On" : "Off"}
+            </button>
+            <select
+              className="select-field"
+              style={{ height: 28, fontSize: 12 }}
+              aria-label="AniList tracking unit"
+              value={anilistLink.syncUnit}
+              disabled={anilistBusy}
+              onChange={(e) =>
+                void handleAniListUpdateLink({
+                  syncUnit: e.target.value as AniListSyncUnit,
+                })
+              }
+            >
+              <option value="chapters">Chapters</option>
+              <option value="volumes">Volumes</option>
+            </select>
+            <select
+              className="select-field"
+              style={{ height: 28, fontSize: 12 }}
+              aria-label="AniList list status"
+              value={anilistLink.remoteStatus}
+              disabled={anilistBusy}
+              onChange={(e) =>
+                void handleAniListUpdateLink({
+                  remoteStatus: e.target.value as AniListRemoteStatus,
+                })
+              }
+            >
+              <option value="CURRENT">Reading</option>
+              <option value="COMPLETED">Completed</option>
+              <option value="PAUSED">Paused</option>
+              <option value="DROPPED">Dropped</option>
+              <option value="PLANNING">Planning</option>
+              <option value="REPEATING">Rereading</option>
+            </select>
+            <button
+              type="button"
+              className="btn"
+              style={{ height: 28, fontSize: 12 }}
+              disabled={anilistBusy || !anilistStatus?.connected}
+              onClick={() => void handleAniListSyncNow()}
+            >
+              <RefreshCw size={12} strokeWidth={1.75} aria-hidden="true" />
+              Sync Now
+            </button>
+            <button
+              type="button"
+              className="btn btn-icon btn-ghost"
+              style={{ width: 28, height: 28 }}
+              title="Unlink from AniList"
+              aria-label="Unlink from AniList"
+              onClick={() => void handleAniListUnlink()}
+            >
+              <Link2Off size={13} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Suwayomi Update Status Banner */}
+      {(updateCheck || updateError || updateQueuedNotice) && (
+        <div
+          role={updateError ? "alert" : "status"}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 12,
+            padding: "12px 16px",
+            border: "1px solid var(--border-strong)",
+            borderLeft: updateError || (updateCheck && updateCheck.newChapters.length > 0)
+              ? "3px solid var(--accent)"
+              : "1px solid var(--border-subtle)",
+            backgroundColor: "var(--bg-surface)",
+            fontSize: 13,
+            color: "var(--ink-primary)",
+            borderRadius: 0,
+          }}
+        >
+          <div style={{ minWidth: 0, flex: 1 }}>
+            {updateError ? (
+              <span>Suwayomi update error: {updateError}</span>
+            ) : updateQueuedNotice ? (
+              <span>{updateQueuedNotice}</span>
+            ) : updateCheck && updateCheck.newChapters.length > 0 ? (
+              <span>
+                <strong>
+                  {updateCheck.newChapters.length} new chapter
+                  {updateCheck.newChapters.length === 1 ? "" : "s"} available
+                </strong>
+                {" "}({formatChapterRangeLabel(updateCheck.newChapters)})
+              </span>
+            ) : updateCheck ? (
+              <span className="desk-meta">
+                Up to date — all {updateCheck.remoteChapterCount} chapters are in your library.
+              </span>
+            ) : null}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {updateCheck && updateCheck.newChapters.length > 0 && !updateError && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={enqueueingUpdates}
+                onClick={() => void handleDownloadNewChapters()}
+              >
+                <Download size={13} strokeWidth={1.75} aria-hidden="true" />
+                {enqueueingUpdates
+                  ? "Queueing..."
+                  : `Download ${updateCheck.newChapters.length} New`}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-icon btn-ghost"
+              style={{ width: 26, height: 26 }}
+              aria-label="Dismiss update message"
+              onClick={() => {
+                setUpdateCheck(null);
+                setUpdateError(null);
+                setUpdateQueuedNotice(null);
+              }}
+            >
+              <X size={13} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Volume / Chapter List */}
       <div>
